@@ -26,23 +26,77 @@ import (
 
 // StorageCheckpointPolicySpec defines the desired state of StorageCheckpointPolicy
 type StorageCheckpointPolicySpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// Label selector for the Pods this Policy protects. Required.
+	Selector metav1.LabelSelector `json:"selector"`
 
-	// foo is an example field of StorageCheckpointPolicy. Edit storagecheckpointpolicy_types.go to remove/update
+	// PollInterval is the kubelet Summary API poll interval. Default "10s";
+	// use "11s" to drift against kubelet's 10s housekeeping. Selected Pods only.
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	// +kubebuilder:default="10s"
+	PollInterval string `json:"pollInterval,omitempty"`
+
+	// Storage is the S3-compatible checkpoint target.
+	Storage StorageRef `json:"storage"`
+
+	// AppEndpoint is the application contract base port/path inside the Pod.
+	AppEndpoint AppEndpoint `json:"appEndpoint"`
+
+	// PolicyThresholdBytes is an optional hard ceiling below the Pod limit, in
+	// bytes. A trigger aid only - TTE drives action.
+	// +optional
+	PolicyThresholdBytes *int64 `json:"policyThresholdBytes,omitempty"`
+
+	// CleanupRoots are the roots the app may offer cleanup candidates from.
+	// The controller never widens this list.
+	// +optional
+	CleanupRoots []string `json:"cleanupRoots,omitempty"`
+}
+
+// StorageRef points at the S3-compatible checkpoint backend and the Secret
+// holding its credentials.
+type StorageRef struct {
+	Bucket            string `json:"bucket"`
+	Endpoint          string `json:"endpoint"`
+	CredentialsSecret string `json:"credentialsSecret"`
+}
+
+// AppEndpoint is the application's MAYDAY contract listener.
+type AppEndpoint struct {
+	Port     int32  `json:"port"`
+	BasePath string `json:"basePath,omitempty"`
 }
 
 // StorageCheckpointPolicyStatus defines the observed state of StorageCheckpointPolicy.
 type StorageCheckpointPolicyStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// Phase is the current workflow state: Normal|Notice|Warning|Critical|Recovery.
+	// +optional
+	// +kubebuilder:validation:Enum=Normal;Notice;Warning;Critical;Recovery
+	Phase string `json:"phase,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// ObservedUsageBytes is the last measured Pod ephemeral-storage usage.
+	// +optional
+	ObservedUsageBytes int64 `json:"observedUsageBytes,omitempty"`
+
+	// VelocityBytesPerSec is the measured growth velocity.
+	// +optional
+	VelocityBytesPerSec float64 `json:"velocityBytesPerSec,omitempty"`
+
+	// TimeToEvictionSeconds is nil when unknown; never carry a fake number.
+	// +optional
+	TimeToEvictionSeconds *float64 `json:"tteSeconds,omitempty"`
+
+	// EstimateQuality classifies the estimate: ok|insufficient|stale.
+	// +optional
+	// +kubebuilder:validation:Enum=ok;insufficient;stale
+	EstimateQuality string `json:"estimateQuality,omitempty"`
+
+	// LastCheckpointGeneration is the last verified checkpoint generation.
+	// +optional
+	LastCheckpointGeneration int64 `json:"lastCheckpointGeneration,omitempty"`
+
+	// LastCleanupReport is the last reclamation report.
+	// +optional
+	LastCleanupReport *CleanupReport `json:"lastCleanupReport,omitempty"`
 
 	// conditions represent the current state of the StorageCheckpointPolicy resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
@@ -57,6 +111,14 @@ type StorageCheckpointPolicyStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// CleanupReport carries the four reclamation numbers separately (Section 10.6).
+type CleanupReport struct {
+	CandidateBytes int64 `json:"candidateBytes,omitempty"`
+	UnlinkedBytes  int64 `json:"unlinkedBytes,omitempty"`
+	HeldOpenBytes  int64 `json:"heldOpenBytes,omitempty"`
+	ReclaimedBytes int64 `json:"reclaimedBytes,omitempty"`
 }
 
 // +kubebuilder:object:root=true

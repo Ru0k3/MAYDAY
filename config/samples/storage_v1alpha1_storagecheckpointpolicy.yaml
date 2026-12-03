@@ -4,6 +4,19 @@ metadata:
   labels:
     app.kubernetes.io/name: mayday
     app.kubernetes.io/managed-by: kustomize
-  name: storagecheckpointpolicy-sample
+  name: image-service
 spec:
-  # TODO(user): Add fields here
+  selector:
+    matchLabels:
+      app: image-service
+  pollInterval: "11s"
+  storage:
+    bucket: mayday-checkpoints
+    endpoint: https://rgw.ceph.internal
+    credentialsSecret: mayday-s3-credentials
+  appEndpoint:
+    port: 8080
+    basePath: /mayday
+  cleanupRoots:
+    - /tmp/processed
+    - /tmp/cache

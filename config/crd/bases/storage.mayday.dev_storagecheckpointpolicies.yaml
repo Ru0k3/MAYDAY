@@ -40,10 +40,101 @@ spec:
           spec:
             description: spec defines the desired state of StorageCheckpointPolicy
             properties:
-              foo:
-                description: foo is an example field of StorageCheckpointPolicy. Edit
-                  storagecheckpointpolicy_types.go to remove/update
+              appEndpoint:
+                description: AppEndpoint is the application contract base port/path
+                  inside the Pod.
+                properties:
+                  basePath:
+                    type: string
+                  port:
+                    format: int32
+                    type: integer
+                required:
+                - port
+                type: object
+              cleanupRoots:
+                description: |-
+                  CleanupRoots are the roots the app may offer cleanup candidates from.
+                  The controller never widens this list.
+                items:
+                  type: string
+                type: array
+              policyThresholdBytes:
+                description: |-
+                  PolicyThresholdBytes is an optional hard ceiling below the Pod limit, in
+                  bytes. A trigger aid only - TTE drives action.
+                format: int64
+                type: integer
+              pollInterval:
+                default: 10s
+                description: |-
+                  PollInterval is the kubelet Summary API poll interval. Default "10s";
+                  use "11s" to drift against kubelet's 10s housekeeping. Selected Pods only.
                 type: string
+              selector:
+                description: Label selector for the Pods this Policy protects. Required.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              storage:
+                description: Storage is the S3-compatible checkpoint target.
+                properties:
+                  bucket:
+                    type: string
+                  credentialsSecret:
+                    type: string
+                  endpoint:
+                    type: string
+                required:
+                - bucket
+                - credentialsSecret
+                - endpoint
+                type: object
+            required:
+            - appEndpoint
+            - selector
+            - storage
             type: object
           status:
             description: status defines the observed state of StorageCheckpointPolicy
@@ -117,6 +208,55 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              estimateQuality:
+                description: 'EstimateQuality classifies the estimate: ok|insufficient|stale.'
+                enum:
+                - ok
+                - insufficient
+                - stale
+                type: string
+              lastCheckpointGeneration:
+                description: LastCheckpointGeneration is the last verified checkpoint
+                  generation.
+                format: int64
+                type: integer
+              lastCleanupReport:
+                description: LastCleanupReport is the last reclamation report.
+                properties:
+                  candidateBytes:
+                    format: int64
+                    type: integer
+                  heldOpenBytes:
+                    format: int64
+                    type: integer
+                  reclaimedBytes:
+                    format: int64
+                    type: integer
+                  unlinkedBytes:
+                    format: int64
+                    type: integer
+                type: object
+              observedUsageBytes:
+                description: ObservedUsageBytes is the last measured Pod ephemeral-storage
+                  usage.
+                format: int64
+                type: integer
+              phase:
+                description: 'Phase is the current workflow state: Normal|Notice|Warning|Critical|Recovery.'
+                enum:
+                - Normal
+                - Notice
+                - Warning
+                - Critical
+                - Recovery
+                type: string
+              tteSeconds:
+                description: TimeToEvictionSeconds is nil when unknown; never carry
+                  a fake number.
+                type: number
+              velocityBytesPerSec:
+                description: VelocityBytesPerSec is the measured growth velocity.
+                type: number
             type: object
         required:
         - spec
