@@ -1,0 +1,9 @@
+apiVersion: storage.mayday.dev/v1alpha1
+kind: StorageCheckpointPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: mayday
+    app.kubernetes.io/managed-by: kustomize
+  name: storagecheckpointpolicy-sample
+spec:
+  # TODO(user): Add fields here
