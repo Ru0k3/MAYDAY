@@ -176,6 +176,17 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.ObservedUsageBytes = usedBytes
 			changed = true
 		}
+	} else {
+		// The selected Pods are gone or have no sample: stale bytes must not
+		// keep looking healthy.
+		if status.ObservedPod != "" {
+			status.ObservedPod = ""
+			changed = true
+		}
+		if status.ObservedUsageBytes != 0 {
+			status.ObservedUsageBytes = 0
+			changed = true
+		}
 	}
 	if status.EstimateQuality != estimateInsufficient {
 		status.EstimateQuality = estimateInsufficient

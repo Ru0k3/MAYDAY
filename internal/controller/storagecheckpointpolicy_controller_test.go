@@ -167,4 +167,35 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
 		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
 	})
+
+	It("clears status when no selected Pod has a sample", func() {
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			Usage: stubUsage{
+				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		for _, pod := range []*corev1.Pod{smaller, larger} {
+			Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pod.Name}, &corev1.Pod{})
+				return apierrors.IsNotFound(err)
+			}).Should(BeTrue())
+		}
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+		Expect(updated.Status.ObservedPod).To(BeEmpty())
+		Expect(updated.Status.ObservedUsageBytes).To(BeZero())
+		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
+	})
 })
