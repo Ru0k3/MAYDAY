@@ -48,6 +48,14 @@ func (s *sampleStore) append(uid types.UID, sample measure.Sample) {
 	s.samples[uid] = window
 }
 
+// window returns a copy so prediction can read the series without holding the
+// lock or racing an append.
+func (s *sampleStore) window(uid types.UID) []measure.Sample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]measure.Sample(nil), s.samples[uid]...)
+}
+
 func (s *sampleStore) latest(uid types.UID) (measure.Sample, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

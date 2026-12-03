@@ -558,11 +558,11 @@ The project aims to improve application resilience and reduce avoidable work los
 
 ## 16. Current Project Status
 
-**Current stage: measurement (build step 2).**
+**Current stage: prediction (build step 3).**
 
-The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage to the Policy status. It does not pause, checkpoint, or delete anything yet.
+The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus an Algorithm A estimate (growth velocity, time to threshold, quality) to the Policy status. It does not pause, checkpoint, or delete anything yet.
 
-The next steps are prediction, then the warning state machine, then pause / checkpoint / cleanup in that order. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
+The next step is the warning state machine, then pause / checkpoint / cleanup in that order. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
 
 ---
 

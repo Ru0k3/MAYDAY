@@ -97,6 +97,19 @@ type StorageCheckpointPolicyStatus struct {
 	// +kubebuilder:validation:Enum=ok;insufficient;stale
 	EstimateQuality string `json:"estimateQuality,omitempty"`
 
+	// SampleCount is the number of samples in the estimate's window.
+	// +optional
+	SampleCount int `json:"sampleCount,omitempty"`
+
+	// MeasurementTime is the kubelet timestamp of the newest sample; its age is
+	// now minus this value.
+	// +optional
+	MeasurementTime *metav1.Time `json:"measurementTime,omitempty"`
+
+	// WindowSeconds is the time from the oldest to the newest sample.
+	// +optional
+	WindowSeconds float64 `json:"windowSeconds,omitempty"`
+
 	// LastCheckpointGeneration is the last verified checkpoint generation.
 	// +optional
 	LastCheckpointGeneration int64 `json:"lastCheckpointGeneration,omitempty"`

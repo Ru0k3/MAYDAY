@@ -34,14 +34,15 @@ import (
 
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
 	"github.com/Ru0k3/MAYDAY/internal/measure"
+	"github.com/Ru0k3/MAYDAY/internal/predict"
 )
 
 const (
 	defaultPollInterval = 10 * time.Second
 	// historyRetention is how long a Pod's series survives without a sample.
 	historyRetention = 5 * time.Minute
-	// estimateInsufficient is honest in v1: no prediction is computed yet.
-	estimateInsufficient = "insufficient"
+	// estimateInsufficient is the honest quality when no estimate can be made.
+	estimateInsufficient = predict.QualityInsufficient
 )
 
 // EventRecorder is the one method MAYDAY uses from the controller-runtime
@@ -107,7 +108,7 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 	}
 
 	r.sample(ctx, policy, pods.Items, interval)
-	r.publishWorst(ctx, policy, pods.Items)
+	r.publishWorst(ctx, policy, pods.Items, interval)
 
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
@@ -154,10 +155,12 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 	r.samples.prune(now.Add(-historyRetention))
 }
 
-// publishWorst writes the worst selected Pod to status, and only when
-// something changed, so a status write cannot drive a reconcile loop.
-func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod) {
+// publishWorst writes the worst selected Pod and its Algorithm A estimate to
+// status, and only when something changed, so a status write cannot drive a
+// reconcile loop.
+func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
 	log := logf.FromContext(ctx)
+	now := time.Now()
 
 	worst, usedBytes, found := r.worstPod(pods)
 	status := policy.Status.DeepCopy()
@@ -176,21 +179,64 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.ObservedUsageBytes = usedBytes
 			changed = true
 		}
+
+		window := r.samples.window(worst.UID)
+		samples := make([]predict.Sample, len(window))
+		for i := range window {
+			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
+		}
+		// Three missed polls make the newest sample stale, not fresh.
+		estimate := predict.Estimate(samples, thresholdBytes(policy, worst), now, 3*interval)
+
+		if status.VelocityBytesPerSec != estimate.VelocityBytesPerSec {
+			status.VelocityBytesPerSec = estimate.VelocityBytesPerSec
+			changed = true
+		}
+		if !sameFloat(status.TimeToEvictionSeconds, estimate.TimeToThresholdSeconds) {
+			status.TimeToEvictionSeconds = estimate.TimeToThresholdSeconds
+			changed = true
+		}
+		if status.EstimateQuality != estimate.Quality {
+			status.EstimateQuality = estimate.Quality
+			changed = true
+		}
+		if status.SampleCount != estimate.SampleCount {
+			status.SampleCount = estimate.SampleCount
+			changed = true
+		}
+		measurementTime := metav1.NewTime(window[len(window)-1].Time)
+		if status.MeasurementTime == nil || !status.MeasurementTime.Time.Equal(measurementTime.Time) {
+			status.MeasurementTime = &measurementTime
+			changed = true
+		}
+		if status.WindowSeconds != estimate.WindowSeconds {
+			status.WindowSeconds = estimate.WindowSeconds
+			changed = true
+		}
 	} else {
-		// The selected Pods are gone or have no sample: stale bytes must not
+		// The selected Pods are gone or have no sample: stale estimates must not
 		// keep looking healthy.
-		if status.ObservedPod != "" {
+		clear := status.ObservedPod != "" ||
+			status.ObservedUsageBytes != 0 ||
+			status.VelocityBytesPerSec != 0 ||
+			status.TimeToEvictionSeconds != nil ||
+			status.SampleCount != 0 ||
+			status.MeasurementTime != nil ||
+			status.WindowSeconds != 0
+		if clear {
 			status.ObservedPod = ""
-			changed = true
-		}
-		if status.ObservedUsageBytes != 0 {
 			status.ObservedUsageBytes = 0
+			status.VelocityBytesPerSec = 0
+			status.TimeToEvictionSeconds = nil
+			status.SampleCount = 0
+			status.MeasurementTime = nil
+			status.WindowSeconds = 0
 			changed = true
 		}
-	}
-	if status.EstimateQuality != estimateInsufficient {
-		status.EstimateQuality = estimateInsufficient
-		changed = true
+		if status.EstimateQuality != estimateInsufficient {
+			status.EstimateQuality = estimateInsufficient
+			changed = true
+		}
 	}
 	if !changed {
 		return
@@ -202,7 +248,25 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		r.event(policy, corev1.EventTypeWarning, "StatusUpdateFailed", err.Error())
 		return
 	}
-	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes)
+	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes,
+		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
+}
+
+// thresholdBytes is the lower of the Pod's own limit and the Policy ceiling.
+func thresholdBytes(policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.Pod) int64 {
+	limit := podEphemeralLimit(pod)
+	if ceiling := policy.Spec.PolicyThresholdBytes; ceiling != nil && *ceiling > 0 &&
+		(limit <= 0 || *ceiling < limit) {
+		return *ceiling
+	}
+	return limit
+}
+
+func sameFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // worstPod picks by share of the Pod's ephemeral-storage limit, falling back

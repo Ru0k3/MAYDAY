@@ -150,6 +150,10 @@ func (in *StorageCheckpointPolicyStatus) DeepCopyInto(out *StorageCheckpointPoli
 		*out = new(float64)
 		**out = **in
 	}
+	if in.MeasurementTime != nil {
+		in, out := &in.MeasurementTime, &out.MeasurementTime
+		*out = (*in).DeepCopy()
+	}
 	if in.LastCleanupReport != nil {
 		in, out := &in.LastCleanupReport, &out.LastCleanupReport
 		*out = new(CleanupReport)

@@ -169,14 +169,18 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 	})
 
 	It("clears status when no selected Pod has a sample", func() {
+		now := time.Now()
 		reconciler := &StorageCheckpointPolicyReconciler{
 			Client:   k8sClient,
 			Scheme:   k8sClient.Scheme(),
 			Recorder: &stubEvents{},
-			Usage: stubUsage{
-				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
-			},
 		}
+		reconciler.samples.append(smaller.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 800,
+		})
+		reconciler.samples.append(smaller.UID, measure.Sample{
+			Time: now, Fetched: now, UsedBytes: 900,
+		})
 
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
@@ -196,6 +200,43 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 		Expect(updated.Status.ObservedPod).To(BeEmpty())
 		Expect(updated.Status.ObservedUsageBytes).To(BeZero())
+		Expect(updated.Status.VelocityBytesPerSec).To(BeZero())
+		Expect(updated.Status.TimeToEvictionSeconds).To(BeNil())
+		Expect(updated.Status.SampleCount).To(BeZero())
+		Expect(updated.Status.MeasurementTime).To(BeNil())
+		Expect(updated.Status.WindowSeconds).To(BeZero())
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
+	})
+
+	It("publishes Algorithm A velocity and TTE for the worst Pod", func() {
+		now := time.Now().Truncate(time.Second)
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+		}
+		// 800 to 900 bytes in 10s against a 1000-byte limit: 10 B/s, 10s to go.
+		reconciler.samples.append(smaller.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 800,
+		})
+		reconciler.samples.append(smaller.UID, measure.Sample{
+			Time: now, Fetched: now, UsedBytes: 900,
+		})
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+		Expect(updated.Status.ObservedPod).To(Equal("smaller"))
+		Expect(updated.Status.ObservedUsageBytes).To(Equal(int64(900)))
+		Expect(updated.Status.VelocityBytesPerSec).To(BeNumerically("~", 10, 1e-6))
+		Expect(updated.Status.TimeToEvictionSeconds).NotTo(BeNil())
+		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically("~", 10, 1e-6))
+		Expect(updated.Status.EstimateQuality).To(Equal("ok"))
+		Expect(updated.Status.SampleCount).To(Equal(2))
+		Expect(updated.Status.MeasurementTime).NotTo(BeNil())
+		Expect(updated.Status.MeasurementTime.Time.Equal(now)).To(BeTrue())
+		Expect(updated.Status.WindowSeconds).To(BeNumerically("~", 10, 1e-6))
 	})
 })

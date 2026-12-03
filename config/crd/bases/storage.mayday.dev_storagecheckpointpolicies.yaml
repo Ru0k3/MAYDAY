@@ -236,6 +236,12 @@ spec:
                     format: int64
                     type: integer
                 type: object
+              measurementTime:
+                description: |-
+                  MeasurementTime is the kubelet timestamp of the newest sample; its age is
+                  now minus this value.
+                format: date-time
+                type: string
               observedPod:
                 description: |-
                   ObservedPod is the selected Pod this status describes: the worst Pod
@@ -257,12 +263,20 @@ spec:
                 - Critical
                 - Recovery
                 type: string
+              sampleCount:
+                description: SampleCount is the number of samples in the estimate's
+                  window.
+                type: integer
               tteSeconds:
                 description: TimeToEvictionSeconds is nil when unknown; never carry
                   a fake number.
                 type: number
               velocityBytesPerSec:
                 description: VelocityBytesPerSec is the measured growth velocity.
+                type: number
+              windowSeconds:
+                description: WindowSeconds is the time from the oldest to the newest
+                  sample.
                 type: number
             type: object
         required:

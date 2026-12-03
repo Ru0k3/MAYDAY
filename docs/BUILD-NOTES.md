@@ -64,4 +64,5 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
 | 0. Tool check | done |
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
+| 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
 
