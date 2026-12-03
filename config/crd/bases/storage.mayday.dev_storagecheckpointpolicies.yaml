@@ -236,9 +236,16 @@ spec:
                     format: int64
                     type: integer
                 type: object
+              observedPod:
+                description: |-
+                  ObservedPod is the selected Pod this status describes: the worst Pod
+                  (highest share of its limit, bytes when no limit is set). Per-Pod detail
+                  stays in events and logs.
+                type: string
               observedUsageBytes:
-                description: ObservedUsageBytes is the last measured Pod ephemeral-storage
-                  usage.
+                description: |-
+                  ObservedUsageBytes is the last measured ephemeral-storage usage of
+                  ObservedPod.
                 format: int64
                 type: integer
               phase:

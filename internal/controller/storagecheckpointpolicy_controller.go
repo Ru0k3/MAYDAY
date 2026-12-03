@@ -18,40 +18,248 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
+	"github.com/Ru0k3/MAYDAY/internal/measure"
 )
+
+const (
+	defaultPollInterval = 10 * time.Second
+	// historyRetention is how long a Pod's series survives without a sample.
+	historyRetention = 5 * time.Minute
+	// estimateInsufficient is honest in v1: no prediction is computed yet.
+	estimateInsufficient = "insufficient"
+)
+
+// EventRecorder is the one method MAYDAY uses from the controller-runtime
+// recorder, so tests need a four-line stub instead of the full interface.
+type EventRecorder interface {
+	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
+}
 
 // StorageCheckpointPolicyReconciler reconciles a StorageCheckpointPolicy object
 type StorageCheckpointPolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// Usage reads ephemeral-storage usage. Nil disables sampling (tests only).
+	Usage measure.Provider
+	// Recorder emits Kubernetes events. Nil is tolerated.
+	Recorder EventRecorder
+
+	samples sampleStore
 }
 
 // +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the StorageCheckpointPolicy object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile samples the Policy's Pods and publishes the worst one to status.
+// v1 acts on nothing: no pause, no checkpoint, no deletion.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	log := logf.FromContext(ctx)
 
-	// TODO(user): your logic here
+	policy := &storagev1alpha1.StorageCheckpointPolicy{}
+	if err := r.Get(ctx, req.NamespacedName, policy); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 
-	return ctrl.Result{}, nil
+	interval := defaultPollInterval
+	if policy.Spec.PollInterval != "" {
+		parsed, err := time.ParseDuration(policy.Spec.PollInterval)
+		switch {
+		case err != nil || parsed <= 0:
+			log.Error(err, "Invalid pollInterval, using default", "pollInterval", policy.Spec.PollInterval)
+			r.event(policy, corev1.EventTypeWarning, "InvalidPollInterval",
+				fmt.Sprintf("pollInterval %q is not a positive duration; using %s", policy.Spec.PollInterval, defaultPollInterval))
+		default:
+			interval = parsed
+		}
+	}
+
+	selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
+	if err != nil {
+		log.Error(err, "Invalid Pod selector")
+		r.event(policy, corev1.EventTypeWarning, "InvalidSelector", err.Error())
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
+
+	// Watch-fed cache read, never an API list per tick.
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(policy.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	r.sample(ctx, policy, pods.Items, interval)
+	r.publishWorst(ctx, policy, pods.Items)
+
+	return ctrl.Result{RequeueAfter: interval}, nil
+}
+
+// sample polls the Summary API once per node that has at least one Pod due,
+// then appends one sample per Pod. Node-level cost, not Pod-level.
+func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
+	if r.Usage == nil {
+		return
+	}
+	log := logf.FromContext(ctx)
+	now := time.Now()
+
+	dueByNode := map[string][]corev1.Pod{}
+	for _, pod := range pods {
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if latest, ok := r.samples.latest(pod.UID); ok && now.Sub(latest.Fetched) < interval {
+			continue
+		}
+		dueByNode[pod.Spec.NodeName] = append(dueByNode[pod.Spec.NodeName], pod)
+	}
+
+	for node, nodePods := range dueByNode {
+		usage, err := r.Usage.PodUsage(ctx, node)
+		if err != nil {
+			log.Error(err, "Could not read kubelet Summary API", "node", node)
+			r.event(policy, corev1.EventTypeWarning, "MeasurementFailed", fmt.Sprintf("node %s: %v", node, err))
+			continue
+		}
+		for _, pod := range nodePods {
+			reading, ok := usage[pod.UID]
+			if !ok || !reading.Measured {
+				log.V(1).Info("No ephemeral-storage reading for Pod", "pod", pod.Name, "uid", pod.UID, "node", node)
+				continue
+			}
+			r.samples.append(pod.UID, measure.Sample{Time: reading.Time, Fetched: now, UsedBytes: reading.UsedBytes})
+			log.V(1).Info("Sampled Pod storage", "pod", pod.Name, "uid", pod.UID,
+				"usedBytes", reading.UsedBytes, "kubeletTime", reading.Time)
+		}
+	}
+
+	r.samples.prune(now.Add(-historyRetention))
+}
+
+// publishWorst writes the worst selected Pod to status, and only when
+// something changed, so a status write cannot drive a reconcile loop.
+func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod) {
+	log := logf.FromContext(ctx)
+
+	worst, usedBytes, found := r.worstPod(pods)
+	status := policy.Status.DeepCopy()
+	changed := false
+
+	if found {
+		if status.ObservedPod != worst.Name {
+			if status.ObservedPod != "" {
+				r.event(policy, corev1.EventTypeNormal, "WorstPodChanged",
+					fmt.Sprintf("worst Pod changed from %s to %s", status.ObservedPod, worst.Name))
+			}
+			status.ObservedPod = worst.Name
+			changed = true
+		}
+		if status.ObservedUsageBytes != usedBytes {
+			status.ObservedUsageBytes = usedBytes
+			changed = true
+		}
+	}
+	if status.EstimateQuality != estimateInsufficient {
+		status.EstimateQuality = estimateInsufficient
+		changed = true
+	}
+	if !changed {
+		return
+	}
+
+	policy.Status = *status
+	if err := r.Status().Update(ctx, policy); err != nil {
+		log.Error(err, "Could not update Policy status")
+		r.event(policy, corev1.EventTypeWarning, "StatusUpdateFailed", err.Error())
+		return
+	}
+	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes)
+}
+
+// worstPod picks by share of the Pod's ephemeral-storage limit, falling back
+// to absolute bytes when no limit is set. v1 heuristic; TTE replaces it later.
+func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod) (corev1.Pod, int64, bool) {
+	var worst corev1.Pod
+	var worstUsed int64
+	worstRatio := -1.0
+	found := false
+
+	for _, pod := range pods {
+		sample, ok := r.samples.latest(pod.UID)
+		if !ok {
+			continue
+		}
+		ratio := 0.0
+		if limit := podEphemeralLimit(pod); limit > 0 {
+			ratio = float64(sample.UsedBytes) / float64(limit)
+		}
+		if !found || ratio > worstRatio || (ratio == worstRatio && sample.UsedBytes > worstUsed) {
+			worst, worstUsed, worstRatio, found = pod, sample.UsedBytes, ratio, true
+		}
+	}
+	return worst, worstUsed, found
+}
+
+// podEphemeralLimit sums container limits: a Pod's ephemeral-storage budget is
+// shared by all of its containers.
+func podEphemeralLimit(pod corev1.Pod) int64 {
+	var total int64
+	for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+		if limit, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
+			total += limit.Value()
+		}
+	}
+	return total
+}
+
+func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.StorageCheckpointPolicy, eventType, reason, message string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(policy, nil, eventType, reason, "Measure", "%s", message)
+}
+
+// policiesForPod maps a Pod change to the Policies that select it, so a new or
+// replaced Pod is picked up without waiting for the next poll.
+func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	policies := &storagev1alpha1.StorageCheckpointPolicyList{}
+	if err := r.List(ctx, policies, client.InNamespace(pod.Namespace)); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
+		if err != nil || !selector.Matches(labels.Set(pod.Labels)) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name},
+		})
+	}
+	return requests
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -59,5 +267,6 @@ func (r *StorageCheckpointPolicyReconciler) SetupWithManager(mgr ctrl.Manager) e
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&storagev1alpha1.StorageCheckpointPolicy{}).
 		Named("storagecheckpointpolicy").
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.policiesForPod)).
 		Complete(r)
 }

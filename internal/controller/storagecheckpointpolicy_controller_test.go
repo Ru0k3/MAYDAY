@@ -18,70 +18,153 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
+	"github.com/Ru0k3/MAYDAY/internal/measure"
 )
 
+// stubUsage stands in for the kubelet in envtest, where no kubelet exists.
+type stubUsage map[types.UID]measure.PodUsage
+
+func (s stubUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
+	return s, nil
+}
+
+// stubEvents records emitted events so tests can assert on them.
+type stubEvents struct {
+	messages []string
+}
+
+func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reason, action, note string, args ...interface{}) {
+	s.messages = append(s.messages, fmt.Sprintf("%s %s: %s", eventType, reason, fmt.Sprintf(note, args...)))
+}
+
 var _ = Describe("StorageCheckpointPolicy Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+	const (
+		policyName = "test-policy"
+		namespace  = "default"
+	)
 
-		ctx := context.Background()
+	ctx := context.Background()
+	key := types.NamespacedName{Name: policyName, Namespace: namespace}
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
-		}
-		storagecheckpointpolicy := &storagev1alpha1.StorageCheckpointPolicy{}
+	var (
+		policy  *storagev1alpha1.StorageCheckpointPolicy
+		smaller *corev1.Pod
+		larger  *corev1.Pod
+	)
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind StorageCheckpointPolicy")
-			err := k8sClient.Get(ctx, typeNamespacedName, storagecheckpointpolicy)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &storagev1alpha1.StorageCheckpointPolicy{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
+	newPod := func(name string, limit string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				Labels:    map[string]string{"app": "mayday-test"},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "node-a",
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "example/app:test",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceEphemeralStorage: resource.MustParse(limit),
+						},
 					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+				}},
+			},
+		}
+	}
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &storagev1alpha1.StorageCheckpointPolicy{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+	BeforeEach(func() {
+		policy = &storagev1alpha1.StorageCheckpointPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
+			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
+				Selector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "mayday-test"}},
+				Storage: storagev1alpha1.StorageRef{
+					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
+				},
+				AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080},
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
-			By("Cleanup the specific resource instance StorageCheckpointPolicy")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &StorageCheckpointPolicyReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+		// 900 of 1000 bytes is 90%; 5000 of 100000 is 5%.
+		smaller = newPod("smaller", "1000")
+		larger = newPod("larger", "100000")
+		Expect(k8sClient.Create(ctx, smaller)).To(Succeed())
+		Expect(k8sClient.Create(ctx, larger)).To(Succeed())
+	})
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+	AfterEach(func() {
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, policy))).To(Succeed())
+		for _, pod := range []*corev1.Pod{smaller, larger} {
+			// Grace 0: envtest has no kubelet, so a terminating Pod would linger
+			// and collide with the next spec's create.
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pod.Name}, &corev1.Pod{})
+				return apierrors.IsNotFound(err)
+			}).Should(BeTrue())
+		}
+	})
+
+	It("publishes the Pod closest to its limit, not the largest Pod", func() {
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			Usage: stubUsage{
+				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
+				larger.UID:  {UID: larger.UID, Time: time.Now(), UsedBytes: 5000, Measured: true},
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+		Expect(updated.Status.ObservedPod).To(Equal("smaller"))
+		Expect(updated.Status.ObservedUsageBytes).To(Equal(int64(900)))
+		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
+	})
+
+	It("does not write status when nothing changed", func() {
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			Usage: stubUsage{
+				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		first := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		second := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
+		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
 	})
 })

@@ -73,7 +73,14 @@ type StorageCheckpointPolicyStatus struct {
 	// +kubebuilder:validation:Enum=Normal;Notice;Warning;Critical;Recovery
 	Phase string `json:"phase,omitempty"`
 
-	// ObservedUsageBytes is the last measured Pod ephemeral-storage usage.
+	// ObservedPod is the selected Pod this status describes: the worst Pod
+	// (highest share of its limit, bytes when no limit is set). Per-Pod detail
+	// stays in events and logs.
+	// +optional
+	ObservedPod string `json:"observedPod,omitempty"`
+
+	// ObservedUsageBytes is the last measured ephemeral-storage usage of
+	// ObservedPod.
 	// +optional
 	ObservedUsageBytes int64 `json:"observedUsageBytes,omitempty"`
 

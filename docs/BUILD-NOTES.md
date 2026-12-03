@@ -42,3 +42,26 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
 - `crd:allowDangerousTypes=true` in the `manifests` Makefile target: Section 4 defines
   `velocityBytesPerSec` and `tteSeconds` as `float64`; controller-gen refuses floats without
   this flag.
+
+## Facts verified on the cluster (step 2)
+
+- Summary API path: `/api/v1/nodes/<node>/stats/summary` returns **404** on k3s v1.37.3.
+  The working path is `/api/v1/nodes/<node>/proxy/stats/summary`, so the RBAC resource is
+  `nodes/proxy` (get), not `nodes/stats`. Section 5.3's marker is wrong for this cluster.
+- Pod readings carry `ephemeral-storage.usedBytes`; the `availableBytes` / `capacityBytes`
+  in that block are **node filesystem** numbers, not the Pod limit. The Pod limit must come
+  from `spec.containers[].resources.limits.ephemeral-storage`.
+- Containers have **no** `ephemeral-storage` key: attribution is `rootfs.usedBytes` +
+  `logs.usedBytes`. Volumes (including `emptyDir`) report `usedBytes`.
+- Events: the controller uses controller-runtime's `GetEventRecorder` (events.k8s.io/v1),
+  because `GetEventRecorderFor` (core/v1) is deprecated and staticcheck flags it. RBAC is
+  therefore `events.k8s.io/events`, not core `events`.
+
+## Status per build step
+
+| Step | State |
+|---|---|
+| 0. Tool check | done |
+| 1. Scaffold + CRD types | done |
+| 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
+
