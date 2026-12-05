@@ -558,7 +558,7 @@ The project aims to improve application resilience and reduce avoidable work los
 
 ## 16. Current Project Status
 
-**Current stage: slow resume and flood behaviour (build step 8).**
+**Current stage: packaging and overhead (build step 9).**
 
 The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus an Algorithm A estimate (growth velocity, time to threshold, quality) to the Policy status. The status also carries the workflow phase (`Normal`, `Notice`, `Warning`, `Critical`, `Recovery`), derived from the warning rule with hysteresis; events fire only on phase changes. On a transition to Warning or worse the controller calls the application's pause endpoint, and it resumes the app when the phase returns to Normal.
 
@@ -566,20 +566,26 @@ Checkpointing and cleanup are wired: the app uploads its checkpoint directly to 
 
 Resume is a ramp, not a switch: after a measured cleanup the controller enters `Recovery`, calls resume, and returns to `Normal` after a 30s settle. The example app reopens intake at 10% -> 50% -> 100% of its in-flight cap, and `examples/pillow-app/flood` is the client that backs off with full jitter, honours `Retry-After`, spends a ~10% retry budget and sends idempotency keys. Two 30-job flood runs passed with no second Critical and no restarts.
 
-The next step is Helm packaging and install docs (Section 12, build step 9); Benchmark 4 measures the controller's overhead against the budget. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
+Packaging is now the primary install: `charts/mayday` ships the CRD, the Section 5.3 RBAC and a single-replica controller Deployment, and `docs/INSTALL.md` carries the full install contract. Benchmark 4 measured 1.6-1.7m CPU and an 18-19Mi working set with about 41 API requests/min whether one or three Pods were protected on a node, well inside the 50m/64Mi request budget.
+
+The next step is scoring Algorithms B-E on recorded traces (Section 6.2, build step 10); Benchmarks 1 and 3 report warning lead time and false/missed warnings. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
 
 ---
 
 ## 16.1 Development Quickstart
 
 ```sh
+helm install mayday charts/mayday -n mayday-system --create-namespace \
+  --set image.repository=<registry>/mayday --set image.tag=<tag>
+# or the kustomize path:
+make deploy IMG=<registry>/mayday:tag
+
 make install    # install the CRDs into the current cluster
 make run        # run the controller from your host against ~/.kube/config
 make test       # envtest unit + integration tests (no cluster needed)
-make deploy IMG=<registry>/mayday:tag
 ```
 
-The development cluster is `k3d` (kind is unavailable on the current host — see `docs/BUILD-NOTES.md`). A Policy needs `selector`, `storage`, and `appEndpoint`; see `config/samples/`.
+See `docs/INSTALL.md` for the install contract, the Policy sample and the workload requirements. The development cluster is `k3d` (kind is unavailable on the current host — see `docs/BUILD-NOTES.md`). A Policy needs `selector`, `storage`, and `appEndpoint`; see `config/samples/`.
 
 ---
 

@@ -30,19 +30,9 @@ rules:
   resources:
   - storagecheckpointpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - storage.mayday.dev
-  resources:
-  - storagecheckpointpolicies/finalizers
-  verbs:
-  - update
 - apiGroups:
   - storage.mayday.dev
   resources:

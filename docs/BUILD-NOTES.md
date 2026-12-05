@@ -278,6 +278,65 @@ same few pending jobs can re-enter Critical after resume (Section 10.6). A 3GiB
 prefill also exceeded the app's original 30s liveness start window and restarted
 it; the harness now prefills 1GiB and sets `initialDelaySeconds: 180`.
 
+## Packaging and overhead (step 9)
+
+- The chart lives at `charts/mayday`: the CRD under `crds/`, a ServiceAccount,
+  the narrowed manager ClusterRole, the leader-election Role, and one controller
+  Deployment. `make helm-crds` copies the generated CRD into the chart;
+  `make helm-lint` lints and renders it. `docs/INSTALL.md` carries the Section 12
+  install contract, the Policy sample, the protectability checklist, the
+  warning-only caveat, verify/upgrade/uninstall steps and the overhead result.
+- RBAC is now the Section 5.3 set, not the scaffold default: Pods
+  `get/list/watch`, `nodes/proxy` `get`, Policies `get/list/watch`, Policy status
+  `get/update/patch`, events `create/patch`. The main-resource write verbs and the
+  unused finalizer permission are gone. `nodes/proxy` is the verified k3s path for
+  `/api/v1/nodes/<node>/proxy/stats/summary`; the guide's `nodes/stats` spelling
+  does not exist there, and widening it would not help.
+- CRDs in `crds/` are installed on first install and are never upgraded or deleted
+  by Helm. `docs/INSTALL.md` tells operators to re-apply the CRD after a chart
+  upgrade; the step-7 incident (the API server silently dropping a new status
+  field) is the reason. `helm uninstall` leaves the CRD and the workloads alone.
+- Fresh-cluster check: a new k3d cluster (`mayday-helm-test`), the v13 image
+  imported, `helm install mayday charts/mayday -n mayday-system --create-namespace`
+  created the CRD, RBAC and a Ready controller; a sample Policy reached
+  `phase: Normal`. `helm uninstall` removed the release but left the CRD, and the
+  cluster was deleted afterwards.
+
+### Benchmark 4 - controller overhead (step 9)
+
+Method: one Policy, 10s poll, one then three `pillow-app` Pods with a 1Gi
+ephemeral limit on one node. The manager exposed metrics over a temporary HTTP
+endpoint; `process_cpu_seconds_total`, `process_resident_memory_bytes` and
+`rest_client_requests_total` were scraped at the ends of a 180s window, with
+`kubectl top` sampled every 20s for the cgroup working set. Leader election was
+on, matching the chart default.
+
+| Protected Pods | CPU avg | CPU peak (`top`) | Working set | RSS | API requests |
+|---|---|---|---|---|---|
+| 1 | 1.61m | 3m | 18Mi | 48.5Mi | 41.7/min |
+| 3 | 1.71m | 3m | 19Mi | 49.3Mi | 41.1/min |
+
+The API rate is flat because the Summary API is polled once per node, not once
+per Pod; the marginal Pod cost is effectively zero. In the v13 runs the window
+held about 6 GETs/min (the Summary reads) and 36 PUTs/min (roughly 30
+leader-election lease renewals plus one status write per poll). The 50m/64Mi
+request budget is not close to binding; the 500m/256Mi limit stays as shipped.
+
+The CPU limit is deliberately above the Section 13 starting budget of 250m. The
+step-8 checkpoint flood produced manager liveness timeouts at a 500m ceiling, so
+cutting it to 250m would make a known-bad burst tighter. The memory limit rises
+from the kustomize manifest's 128Mi to 256Mi for the same burst headroom; the
+steady-state working set is 18-19Mi. Leader election is on by default because it
+makes a rolling update safe with one replica. Setting `leaderElection=false`
+makes the chart switch the Deployment to `Recreate` so two controllers cannot
+overlap; the API rate then drops to roughly 11/min, and `docs/INSTALL.md` says so.
+
+The benchmark caught one real bug: with three equal-usage Pods, `worstPod` broke
+ties by list order, so `observedPod` flipped every poll and emitted 19
+`WorstPodChanged` events in three minutes. The v13 tie-break is the Pod name; the
+rerun had no churn and the same 3-Pod API rate as the 1-Pod run. Unit tests cover
+the tie and the case where a larger usage must still win.
+
 ## Status per build step
 
 | Step | State |
@@ -291,4 +350,5 @@ it; the harness now prefills 1GiB and sets `initialDelaySeconds: 180`.
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
 | 8. Slow resume + retry budget | done: the example app ramps intake 10% -> 50% -> 100% in 5s steps; `Recovery` gates resume on verified + measured cleanup and returns to Normal after a 30s settle; the flood client ships full-jitter backoff, `Retry-After`, a ~10% retry budget and idempotency keys. Two 30-job flood runs passed with no second Critical and 0 restarts (section above). |
+| 9. Packaging + overhead | done: Helm chart at `charts/mayday` (CRD, Section 5.3 RBAC, one Deployment), `docs/INSTALL.md`, fresh-cluster install/uninstall verified. Benchmark 4: 1.6-1.7m CPU, 18-19Mi working set, ~41 API requests/min flat from 1 to 3 Pods on one node, against a 50m/64Mi request budget. |
 

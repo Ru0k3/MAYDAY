@@ -51,6 +51,16 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=$(YEAR) paths="./..."
 
+.PHONY: helm-crds
+helm-crds: manifests ## Copy generated CRDs into the Helm chart.
+	@mkdir -p charts/mayday/crds
+	cp config/crd/bases/*.yaml charts/mayday/crds/
+
+.PHONY: helm-lint
+helm-lint: helm-crds ## Lint and render the Helm chart.
+	helm lint charts/mayday
+	helm template mayday charts/mayday --include-crds >/dev/null
+
 .PHONY: fmt
 fmt: ## Run go fmt against code.
 	go fmt ./...

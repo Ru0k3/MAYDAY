@@ -108,9 +108,8 @@ type StorageCheckpointPolicyReconciler struct {
 	samples sampleStore
 }
 
-// +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=storage.mayday.dev,resources=storagecheckpointpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -721,7 +720,9 @@ func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod, maxAge t
 		if limit := podEphemeralLimit(pod); limit > 0 {
 			ratio = float64(sample.UsedBytes) / float64(limit)
 		}
-		if !found || ratio > worstRatio || (ratio == worstRatio && sample.UsedBytes > worstUsed) {
+		if !found || ratio > worstRatio ||
+			(ratio == worstRatio && (sample.UsedBytes > worstUsed ||
+				(sample.UsedBytes == worstUsed && pod.Name < worst.Name))) {
 			worst, worstUsed, worstRatio, found = pod, sample.UsedBytes, ratio, true
 		}
 	}
