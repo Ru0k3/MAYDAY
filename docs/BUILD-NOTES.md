@@ -76,8 +76,12 @@ unknown.
 - The controller calls the Section 11 contract at `http://<podIP>:<port><basePath>/pause`
   and `/resume` with a 5s client timeout. It acts on the worst Pod only, and only on a
   phase transition: pause at Warning or worse, stay paused through Notice, resume at Normal.
-  Recovery keeps the pause. A failed call emits `PauseFailed`/`ResumeFailed` and is retried on
-  the next transition, not in a tight loop.
+  Recovery keeps the pause. A failed call emits `PauseFailed`/`ResumeFailed` and is **not**
+  retried until the next phase transition; an app can keep filling after a transient
+  failure. Retry and per-Pod action tracking belong with the incident lifecycle in steps 6-8.
+- The manager must run **in-cluster** for pause/resume: a manager on the host cannot route to
+  k3d Pod IPs, so the call times out. Live checks use the manager Deployment from
+  `config/default` with a scratch image and an `emptyDir` at `/tmp` for the generated TLS certs.
 - `examples/pillow-app` implements the contract: `/readyz` returns 503 while draining,
   `/healthz` stays 200 so kubelet never restarts a paused Pod and loses the state MAYDAY is
   protecting. `examples/pillow-app/deployment.yaml` wires the probes (`periodSeconds: 2`,
@@ -85,6 +89,18 @@ unknown.
 - Ingress guardrail: lower the Service/ingress rate limit during a pause, never zero it.
   Zeroing turns a pause into an outage and guarantees a retry flood on resume. Readiness
   propagation (EndpointSlice, kube-proxy, ingress) is measured on the cluster, not assumed.
+
+## Live check (step 5)
+
+Ran the manager as an in-cluster Pod against `examples/pillow-app` (1Gi limit, 5s poll,
+20 MiB every 2s). The phase went `Normal -> Critical` at 629 MiB with TTE 125s (the pair was
+short and noisy), the controller called `/mayday/pause`, and the app logged the incident.
+The Pod stayed `Running` with 0 restarts while `/readyz` returned 503 and `/healthz` 200, and
+usage stopped at 650,178,560 bytes after the one in-flight 20 MiB write. That is the step's
+done-when: the Pod stops filling and stays alive.
+
+The first attempt ran the manager on the host and the pause timed out: host networking cannot
+reach k3d Pod IPs. The in-cluster run is the faithful path.
 
 ## Status per build step
 
@@ -95,5 +111,5 @@ unknown.
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
 | 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
-| 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check pending. |
+| 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 
