@@ -42,9 +42,10 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
 - `crd:allowDangerousTypes=true` in the `manifests` Makefile target: Section 4 defines
   `velocityBytesPerSec` and `tteSeconds` as `float64`; controller-gen refuses floats without
   this flag.
-- Run builds and tests with `CGO_ENABLED=0`. With cgo on, the external linker stalls in `D`
-  state on this host under memory pressure; the project needs no cgo, and the internal
-  linker finishes in seconds.
+- Run builds and tests with `CGO_ENABLED=0`, and link manager binaries with
+  `-ldflags=-linkmode=internal`. With the external linker the process stalls in `D` state on
+  this host under memory pressure; the project needs no cgo, and internal linking finishes
+  in seconds.
 
 ## Facts verified on the cluster (step 2)
 
@@ -60,6 +61,16 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
   because `GetEventRecorderFor` (core/v1) is deprecated and staticcheck flags it. RBAC is
   therefore `events.k8s.io/events`, not core `events`.
 
+## Live check (step 4)
+
+A scratch-image filler wrote 20 MiB every 2s (1Gi limit, 5s poll) on the rebuilt k3d cluster.
+The controller moved the Policy `Normal -> Notice` at 60 MiB / TTE 96s, then
+`Notice -> Critical` at 140 MiB / TTE 55s, emitting `PhaseChanged` events. It skipped
+`Warning` because the 5s poll and the burst moved TTE from 96s to 55s across the 70-80s band;
+that is Algorithm A latest-pair noise, not a state-machine fault. Velocity alternated between
+0 and ~20 MiB/s for the same reason, and the phase correctly held Critical while TTE was
+unknown.
+
 ## Status per build step
 
 | Step | State |
@@ -68,5 +79,5 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
-| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
+| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
 
