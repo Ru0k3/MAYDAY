@@ -45,6 +45,20 @@ const (
 	estimateInsufficient = predict.QualityInsufficient
 )
 
+// shortcut: phase timings are placeholders until steps 5-7 measure pause,
+// checkpoint, upload, verify and cleanup. T_required still needs a sum now.
+var warningConfig = predict.WarningConfig{
+	Required: predict.Required{
+		Pause:      5 * time.Second,
+		Checkpoint: 10 * time.Second,
+		Upload:     30 * time.Second,
+		Verify:     5 * time.Second,
+		Cleanup:    10 * time.Second,
+		Buffer:     10 * time.Second,
+	},
+	DecisionMargin: 10 * time.Second,
+}
+
 // EventRecorder is the one method MAYDAY uses from the controller-runtime
 // recorder, so tests need a four-line stub instead of the full interface.
 type EventRecorder interface {
@@ -185,8 +199,9 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		for i := range window {
 			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
 		}
+		threshold := thresholdBytes(policy, worst)
 		// Three missed polls make the newest sample stale, not fresh.
-		estimate := predict.Estimate(samples, thresholdBytes(policy, worst), now, 3*interval)
+		estimate := predict.Estimate(samples, threshold, now, 3*interval)
 
 		if status.VelocityBytesPerSec != estimate.VelocityBytesPerSec {
 			status.VelocityBytesPerSec = estimate.VelocityBytesPerSec
@@ -213,6 +228,30 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.WindowSeconds = estimate.WindowSeconds
 			changed = true
 		}
+
+		// shortcut: only the Pod-limit risk path is wired; node pressure needs
+		// verified kubelet thresholds (Sections 5.2 and 14.4).
+		oldLevel := predict.Level(status.Phase)
+		if oldLevel == "" {
+			oldLevel = predict.LevelNormal
+		}
+		nextLevel := predict.NextLevel(oldLevel, predict.Risk{
+			UsageBytes:             usedBytes,
+			ThresholdBytes:         threshold,
+			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
+		}, warningConfig)
+		if predict.Level(status.Phase) != nextLevel {
+			status.Phase = string(nextLevel)
+			changed = true
+			if oldLevel != nextLevel {
+				eventType := corev1.EventTypeNormal
+				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
+					eventType = corev1.EventTypeWarning
+				}
+				r.event(policy, eventType, "PhaseChanged",
+					fmt.Sprintf("phase changed from %s to %s", oldLevel, nextLevel))
+			}
+		}
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
 		// keep looking healthy.
@@ -222,7 +261,8 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.TimeToEvictionSeconds != nil ||
 			status.SampleCount != 0 ||
 			status.MeasurementTime != nil ||
-			status.WindowSeconds != 0
+			status.WindowSeconds != 0 ||
+			status.Phase != string(predict.LevelNormal)
 		if clear {
 			status.ObservedPod = ""
 			status.ObservedUsageBytes = 0
@@ -231,6 +271,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.SampleCount = 0
 			status.MeasurementTime = nil
 			status.WindowSeconds = 0
+			status.Phase = string(predict.LevelNormal)
 			changed = true
 		}
 		if status.EstimateQuality != estimateInsufficient {

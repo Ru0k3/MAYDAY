@@ -205,6 +205,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.SampleCount).To(BeZero())
 		Expect(updated.Status.MeasurementTime).To(BeNil())
 		Expect(updated.Status.WindowSeconds).To(BeZero())
+		Expect(updated.Status.Phase).To(Equal("Normal"))
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
 	})
 
@@ -238,5 +239,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.MeasurementTime).NotTo(BeNil())
 		Expect(updated.Status.MeasurementTime.Time.Equal(now)).To(BeTrue())
 		Expect(updated.Status.WindowSeconds).To(BeNumerically("~", 10, 1e-6))
+		// 10s to the limit is inside T_required, so the warning rule says Critical.
+		Expect(updated.Status.Phase).To(Equal("Critical"))
 	})
 })
