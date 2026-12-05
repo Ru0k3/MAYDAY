@@ -1,0 +1,59 @@
+# Example workload for the Section 11 contract and the Section 8.2 probe split.
+# Build: CGO_ENABLED=0 go build -o pillow-app ./examples/pillow-app
+# The readiness probe must be fast (periodSeconds: 2, failureThreshold: 1) so a
+# pause removes the Pod from the Service quickly. Liveness must never depend on
+# the draining flag: a restart would throw away the state MAYDAY is protecting.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: image-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: image-service
+  template:
+    metadata:
+      labels:
+        app: image-service
+    spec:
+      containers:
+        - name: app
+          image: pillow-app:dev
+          args: ["-dir=/tmp/processed", "-every=2s", "-size=20971520"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            limits:
+              ephemeral-storage: 1Gi
+          volumeMounts:
+            - name: processed
+              mountPath: /tmp/processed
+      volumes:
+        - name: processed
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: image-service
+spec:
+  selector:
+    app: image-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

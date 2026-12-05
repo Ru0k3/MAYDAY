@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
+	"github.com/Ru0k3/MAYDAY/internal/appclient"
 	"github.com/Ru0k3/MAYDAY/internal/controller"
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 	// +kubebuilder:scaffold:imports
@@ -195,6 +197,7 @@ func main() {
 		Scheme:   mgr.GetScheme(),
 		Usage:    measure.NewKubelet(clientset),
 		Recorder: mgr.GetEventRecorder("mayday"),
+		App:      appclient.New(5 * time.Second),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagecheckpointpolicy")
 		os.Exit(1)

@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
+	"github.com/Ru0k3/MAYDAY/internal/appclient"
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 	"github.com/Ru0k3/MAYDAY/internal/predict"
 )
@@ -65,6 +66,12 @@ type EventRecorder interface {
 	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
 }
 
+// App is the Section 11 application contract. Nil disables pause/resume.
+type App interface {
+	Pause(ctx context.Context, ep appclient.Endpoint, incidentID string) error
+	Resume(ctx context.Context, ep appclient.Endpoint, incidentID string) error
+}
+
 // StorageCheckpointPolicyReconciler reconciles a StorageCheckpointPolicy object
 type StorageCheckpointPolicyReconciler struct {
 	client.Client
@@ -74,6 +81,8 @@ type StorageCheckpointPolicyReconciler struct {
 	Usage measure.Provider
 	// Recorder emits Kubernetes events. Nil is tolerated.
 	Recorder EventRecorder
+	// App calls the application contract. Nil disables pause/resume (tests only).
+	App App
 
 	samples sampleStore
 }
@@ -85,8 +94,8 @@ type StorageCheckpointPolicyReconciler struct {
 // +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile samples the Policy's Pods and publishes the worst one to status.
-// v1 acts on nothing: no pause, no checkpoint, no deletion.
+// Reconcile samples the Policy's Pods, publishes the worst one to status, and
+// pauses or resumes the app on phase changes. No checkpoint or deletion yet.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -244,6 +253,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.Phase = string(nextLevel)
 			changed = true
 			if oldLevel != nextLevel {
+				r.act(ctx, policy, worst, oldLevel, nextLevel)
 				eventType := corev1.EventTypeNormal
 				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
 					eventType = corev1.EventTypeWarning
@@ -291,6 +301,48 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	}
 	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes,
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
+}
+
+// act pauses or resumes the worst Pod on a phase change. Pause starts at
+// Warning; once paused it holds through Notice and resumes only at Normal, so a
+// reading on the boundary cannot flap the app. Recovery is paused too.
+//
+// shortcut: only the worst Pod is acted on, and a failed call is not retried
+// until the next transition. Multi-Pod action tracking arrives with the
+// checkpoint/cleanup work in steps 7-8.
+func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.Pod, from, to predict.Level) {
+	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
+		return
+	}
+	ep := appclient.Endpoint{
+		PodIP:    pod.Status.PodIP,
+		Port:     policy.Spec.AppEndpoint.Port,
+		BasePath: policy.Spec.AppEndpoint.BasePath,
+	}
+
+	wasPaused := from == predict.LevelWarning || from == predict.LevelCritical || from == predict.LevelRecovery
+	paused := to == predict.LevelWarning || to == predict.LevelCritical || to == predict.LevelRecovery ||
+		(wasPaused && to == predict.LevelNotice)
+
+	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, to, time.Now().UnixNano())
+	switch {
+	case paused && !wasPaused:
+		if err := r.App.Pause(ctx, ep, incidentID); err != nil {
+			r.event(policy, corev1.EventTypeWarning, "PauseFailed",
+				fmt.Sprintf("could not pause %s: %v", pod.Name, err))
+			return
+		}
+		r.event(policy, corev1.EventTypeNormal, "Paused",
+			fmt.Sprintf("paused %s for incident %s", pod.Name, incidentID))
+	case !paused && wasPaused:
+		if err := r.App.Resume(ctx, ep, incidentID); err != nil {
+			r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
+				fmt.Sprintf("could not resume %s: %v", pod.Name, err))
+			return
+		}
+		r.event(policy, corev1.EventTypeNormal, "Resumed",
+			fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
+	}
 }
 
 // thresholdBytes is the lower of the Pod's own limit and the Policy ceiling.

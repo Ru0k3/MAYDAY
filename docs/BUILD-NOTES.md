@@ -71,6 +71,21 @@ that is Algorithm A latest-pair noise, not a state-machine fault. Velocity alter
 0 and ~20 MiB/s for the same reason, and the phase correctly held Critical while TTE was
 unknown.
 
+## Pause / resume (step 5)
+
+- The controller calls the Section 11 contract at `http://<podIP>:<port><basePath>/pause`
+  and `/resume` with a 5s client timeout. It acts on the worst Pod only, and only on a
+  phase transition: pause at Warning or worse, stay paused through Notice, resume at Normal.
+  Recovery keeps the pause. A failed call emits `PauseFailed`/`ResumeFailed` and is retried on
+  the next transition, not in a tight loop.
+- `examples/pillow-app` implements the contract: `/readyz` returns 503 while draining,
+  `/healthz` stays 200 so kubelet never restarts a paused Pod and loses the state MAYDAY is
+  protecting. `examples/pillow-app/deployment.yaml` wires the probes (`periodSeconds: 2`,
+  `failureThreshold: 1`) and an `emptyDir` under the 1Gi limit.
+- Ingress guardrail: lower the Service/ingress rate limit during a pause, never zero it.
+  Zeroing turns a pause into an outage and guarantees a retry flood on resume. Readiness
+  propagation (EndpointSlice, kube-proxy, ingress) is measured on the cluster, not assumed.
+
 ## Status per build step
 
 | Step | State |
@@ -80,4 +95,5 @@ unknown.
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
 | 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
+| 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check pending. |
 

@@ -1,0 +1,148 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Command pillow-app is the Section 14.3 burst case: an image service that
+// writes processed images into a local directory until MAYDAY pauses it.
+//
+// It implements the Section 11 pause/resume contract and the Section 8.2 probe
+// split: /readyz fails while draining, /healthz never does.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+)
+
+type app struct {
+	basePath string
+	dir      string
+	every    time.Duration
+	size     int64
+
+	draining atomic.Bool
+}
+
+func main() {
+	addr := flag.String("addr", ":8080", "listen address")
+	basePath := flag.String("base-path", "/mayday", "contract base path")
+	dir := flag.String("dir", "/tmp", "where processed images are written")
+	every := flag.Duration("every", 2*time.Second, "delay between images")
+	size := flag.Int64("size", 20<<20, "bytes written per image")
+	flag.Parse()
+
+	a := &app{basePath: *basePath, dir: *dir, every: *every, size: *size}
+	if err := os.MkdirAll(a.dir, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	go a.fill()
+
+	log.Printf("pillow-app listening on %s base=%s dir=%s", *addr, *basePath, *dir)
+	log.Fatal(http.ListenAndServe(*addr, a.routes()))
+}
+
+// routes wires the contract and the probes.
+func (a *app) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+a.basePath+"/pause", a.pause)
+	mux.HandleFunc("POST "+a.basePath+"/resume", a.resume)
+	mux.HandleFunc("GET /readyz", a.ready)
+	mux.HandleFunc("GET /healthz", a.health)
+	return mux
+}
+
+func (a *app) pause(w http.ResponseWriter, r *http.Request) {
+	incident := decodeIncident(r)
+	a.draining.Store(true)
+	log.Printf("paused incident=%s", incident)
+	writeJSON(w, http.StatusOK, map[string]any{"paused": true, "incidentId": incident})
+}
+
+func (a *app) resume(w http.ResponseWriter, r *http.Request) {
+	incident := decodeIncident(r)
+	a.draining.Store(false)
+	log.Printf("resumed incident=%s", incident)
+	writeJSON(w, http.StatusOK, map[string]any{"paused": false, "incidentId": incident})
+}
+
+// ready fails while draining so the EndpointSlice controller removes the Pod.
+func (a *app) ready(w http.ResponseWriter, _ *http.Request) {
+	if a.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
+}
+
+// health stays up during a pause: a liveness failure would restart the Pod and
+// throw away the local state MAYDAY is protecting.
+func (a *app) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"healthy": true})
+}
+
+// fill writes new images until draining is set, then stops without exiting.
+func (a *app) fill() {
+	block := make([]byte, 1<<20)
+	for i := 0; ; i++ {
+		if a.draining.Load() {
+			time.Sleep(a.every)
+			continue
+		}
+		if err := a.writeImage(filepath.Join(a.dir, fmt.Sprintf("image-%d.jpg", i)), block); err != nil {
+			log.Printf("fill: %v", err)
+		}
+		time.Sleep(a.every)
+	}
+}
+
+func (a *app) writeImage(path string, block []byte) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for written := int64(0); written < a.size; {
+		n := int64(len(block))
+		if a.size-written < n {
+			n = a.size - written
+		}
+		if _, err := f.Write(block[:n]); err != nil {
+			return err
+		}
+		written += n
+	}
+	return nil
+}
+
+func decodeIncident(r *http.Request) string {
+	var body struct {
+		IncidentID string `json:"incidentId"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	return body.IncidentID
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
