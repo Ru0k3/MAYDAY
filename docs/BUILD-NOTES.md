@@ -102,6 +102,50 @@ done-when: the Pod stops filling and stays alive.
 The first attempt ran the manager on the host and the pause timed out: host networking cannot
 reach k3d Pod IPs. The in-cluster run is the faithful path.
 
+## Checkpoint (step 6)
+
+- The controller calls `POST /mayday/checkpoint` at Warning or Critical, after the
+  pause. The app returns immediately with a replayable state
+  (`pending|creating|uploading|verifying|done|failed`) and the controller polls on
+  the normal reconcile; no request is held open.
+- `internal/checkpoint` applies Section 9.2 and reports a level:
+  `transport -> metadata -> checksum -> readback -> restore`. A report for another
+  generation or workload is rejected. Deletion will require `restore`.
+- The example app streams a tar of its data directory straight into an S3
+  multipart upload (no second copy on disk), uploads a manifest object, then
+  downloads the object back, re-hashes it, and walks it as a restore dry-run.
+  `MAYDAY_POD_UID` comes from the Downward API, so a replacement Pod cannot claim
+  an older checkpoint.
+- The development backend is SeaweedFS (`chrislusf/seaweedfs`) in-cluster, because
+  the MinIO images were not pullable on this host. The code path is one S3 client;
+  production still targets Rook Ceph RGW (Section 9.1).
+
+## Live check (step 6)
+
+`Normal -> Critical` at 838 MiB, generation 1 checkpoint uploaded and verified at
+level `restore`, size 838,882,304 bytes. Upload plus read-back took about 50 s.
+
+Benchmark 2 drives the same create + upload + read-back path directly from the
+app (`-prefill` fills an exact size before the fill loop, then a manual pause and
+`POST /mayday/checkpoint` starts generation 1). Wall-clock, three runs on k3d
+against SeaweedFS:
+
+| Checkpoint size | Time | Effective throughput |
+|---|---|---|
+| 100 MiB (104,861,184 B) | 1.04 s | ~101 MiB/s |
+| 500 MiB (524,301,824 B) | 5.11 s | ~103 MiB/s |
+| 1 GiB (1,073,769,472 B) | 9.16 s | ~117 MiB/s |
+
+Each run includes SHA-256 creation, multipart upload, stat, full read-back and
+re-hash. Time grows linearly with size, about 8.9 ms/MiB, so `T_upload` can be
+estimated from measured throughput rather than a fixed constant.
+
+Two bugs surfaced only on the cluster: the CRD had to be re-applied before the new
+status fields would persist (the API server silently drops unknown fields), and
+`worstPod` kept choosing a dead Pod's last sample. `worstPod` now ignores samples
+older than three poll intervals, so a replaced Pod cannot keep status and actions
+pointed at a dead IP.
+
 ## Status per build step
 
 | Step | State |

@@ -140,16 +140,22 @@ func TestManageCheckpointCapsAttempts(t *testing.T) {
 	}
 }
 
-func TestManageCheckpointOnlyAtCritical(t *testing.T) {
+func TestManageCheckpointOnlyWhenActing(t *testing.T) {
 	policy, pod, status := checkpointFixture()
 	app := &checkpointApp{status: verifiedStatus("pod-uid")}
 	r := &StorageCheckpointPolicyReconciler{App: app}
 
-	for _, level := range []predict.Level{predict.LevelNormal, predict.LevelNotice, predict.LevelWarning, predict.LevelRecovery} {
+	for _, level := range []predict.Level{predict.LevelNormal, predict.LevelNotice, predict.LevelRecovery} {
 		changed := false
 		r.manageCheckpoint(context.Background(), policy, status, pod, level, &changed)
 	}
 	if app.calls != 0 {
-		t.Fatalf("checkpoint requested at a non-Critical level: %d calls", app.calls)
+		t.Fatalf("checkpoint requested below Warning: %d calls", app.calls)
+	}
+
+	changed := false
+	r.manageCheckpoint(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
+	if app.calls != 1 {
+		t.Fatalf("checkpoint not requested at Warning: %d calls", app.calls)
 	}
 }

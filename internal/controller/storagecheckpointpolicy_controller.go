@@ -195,7 +195,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	log := logf.FromContext(ctx)
 	now := time.Now()
 
-	worst, usedBytes, found := r.worstPod(pods)
+	worst, usedBytes, found := r.worstPod(pods, 3*interval)
 	status := policy.Status.DeepCopy()
 	changed := false
 
@@ -314,12 +314,14 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
 }
 
-// manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is
-// Critical. Pause has already happened. Checkpoint bytes never pass through the
-// controller: this carries the instruction and reads back a manifest, which
-// Section 9.2 then verifies before anything downstream may rely on it.
+// manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is at
+// Warning or worse. Pause runs first at the same transition, then the app
+// quiesces and checkpoints. Checkpoint bytes never pass through the controller:
+// this carries the instruction and reads back a manifest, which Section 9.2
+// then verifies before anything downstream may rely on it.
 func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
-	if r.App == nil || level != predict.LevelCritical || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
+	if r.App == nil || (level != predict.LevelWarning && level != predict.LevelCritical) ||
+		policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
 	// Nothing more to do while this generation is verified.
@@ -463,16 +465,18 @@ func sameFloat(a, b *float64) bool {
 }
 
 // worstPod picks by share of the Pod's ephemeral-storage limit, falling back
-// to absolute bytes when no limit is set. v1 heuristic; TTE replaces it later.
-func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod) (corev1.Pod, int64, bool) {
+// to absolute bytes when no limit is set. A stale sample cannot win: a gone or
+// replaced Pod must not keep status and actions pointed at a dead IP.
+func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod, maxAge time.Duration) (corev1.Pod, int64, bool) {
 	var worst corev1.Pod
 	var worstUsed int64
 	worstRatio := -1.0
 	found := false
+	now := time.Now()
 
 	for _, pod := range pods {
 		sample, ok := r.samples.latest(pod.UID)
-		if !ok {
+		if !ok || now.Sub(sample.Fetched) > maxAge {
 			continue
 		}
 		ratio := 0.0

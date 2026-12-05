@@ -62,6 +62,7 @@ func main() {
 	dir := flag.String("dir", "/tmp", "where processed images are written")
 	every := flag.Duration("every", 2*time.Second, "delay between images")
 	size := flag.Int64("size", 20<<20, "bytes written per image")
+	prefill := flag.Int64("prefill", 0, "bytes to write before filling, for benchmarks")
 	flag.Parse()
 
 	podUID := os.Getenv("MAYDAY_POD_UID")
@@ -79,6 +80,11 @@ func main() {
 	}
 	if err := os.MkdirAll(a.dir, 0o755); err != nil {
 		log.Fatal(err)
+	}
+	if *prefill > 0 {
+		if err := a.writePrefill(*prefill); err != nil {
+			log.Fatal(err)
+		}
 	}
 	go a.fill()
 
@@ -146,20 +152,40 @@ func (a *app) fill() {
 }
 
 func (a *app) writeImage(path string, block []byte) error {
+	return a.writeSized(path, block, a.size)
+}
+
+func (a *app) writeSized(path string, block []byte, size int64) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	for written := int64(0); written < a.size; {
+	for written := int64(0); written < size; {
 		n := int64(len(block))
-		if a.size-written < n {
-			n = a.size - written
+		if size-written < n {
+			n = size - written
 		}
 		if _, err := f.Write(block[:n]); err != nil {
 			return err
 		}
 		written += n
+	}
+	return nil
+}
+
+// writePrefill fills the directory to a fixed size before the fill loop starts,
+// so Benchmark 2 can measure checkpoints of exact sizes.
+func (a *app) writePrefill(total int64) error {
+	block := make([]byte, 1<<20)
+	for i := int64(0); i*a.size < total; i++ {
+		n := a.size
+		if remaining := total - i*a.size; remaining < n {
+			n = remaining
+		}
+		if err := a.writeSized(filepath.Join(a.dir, fmt.Sprintf("prefill-%d.jpg", i)), block, n); err != nil {
+			return err
+		}
 	}
 	return nil
 }
