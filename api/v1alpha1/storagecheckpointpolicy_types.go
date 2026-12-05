@@ -114,6 +114,32 @@ type StorageCheckpointPolicyStatus struct {
 	// +optional
 	LastCheckpointGeneration int64 `json:"lastCheckpointGeneration,omitempty"`
 
+	// CheckpointGeneration is the generation currently being created or
+	// verified. It is 0 until the first Critical phase.
+	// +optional
+	CheckpointGeneration int64 `json:"checkpointGeneration,omitempty"`
+
+	// CheckpointState is the app's checkpoint state, or verified/failed.
+	// +optional
+	CheckpointState string `json:"checkpointState,omitempty"`
+
+	// CheckpointLevel is the highest verification level proven: none,
+	// transport, metadata, checksum, readback or restore (Section 9.2).
+	// +optional
+	CheckpointLevel string `json:"checkpointLevel,omitempty"`
+
+	// CheckpointSizeBytes is the size the app reported for the checkpoint.
+	// +optional
+	CheckpointSizeBytes int64 `json:"checkpointSizeBytes,omitempty"`
+
+	// CheckpointAttempts counts failed attempts for the current generation.
+	// +optional
+	CheckpointAttempts int `json:"checkpointAttempts,omitempty"`
+
+	// CheckpointError is the last failure reason, empty after success.
+	// +optional
+	CheckpointError string `json:"checkpointError,omitempty"`
+
 	// LastCleanupReport is the last reclamation report.
 	// +optional
 	LastCleanupReport *CleanupReport `json:"lastCleanupReport,omitempty"`

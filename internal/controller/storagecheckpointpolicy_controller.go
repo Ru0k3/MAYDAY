@@ -34,8 +34,15 @@ import (
 
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
 	"github.com/Ru0k3/MAYDAY/internal/appclient"
+	"github.com/Ru0k3/MAYDAY/internal/checkpoint"
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 	"github.com/Ru0k3/MAYDAY/internal/predict"
+)
+
+const (
+	// maxCheckpointAttempts stops a failing backend from being retried forever
+	// (Section 15: retry with a cap and a log).
+	maxCheckpointAttempts = 3
 )
 
 const (
@@ -66,10 +73,12 @@ type EventRecorder interface {
 	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
 }
 
-// App is the Section 11 application contract. Nil disables pause/resume.
+// App is the Section 11 application contract. Nil disables pause/resume and
+// checkpointing.
 type App interface {
 	Pause(ctx context.Context, ep appclient.Endpoint, incidentID string) error
 	Resume(ctx context.Context, ep appclient.Endpoint, incidentID string) error
+	Checkpoint(ctx context.Context, ep appclient.Endpoint, req appclient.CheckpointRequest) (appclient.CheckpointStatus, error)
 }
 
 // StorageCheckpointPolicyReconciler reconciles a StorageCheckpointPolicy object
@@ -95,7 +104,8 @@ type StorageCheckpointPolicyReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile samples the Policy's Pods, publishes the worst one to status, and
-// pauses or resumes the app on phase changes. No checkpoint or deletion yet.
+// acts on phase changes: pause, then a verified checkpoint at Critical. Deletion
+// is not wired yet.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -262,6 +272,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 					fmt.Sprintf("phase changed from %s to %s", oldLevel, nextLevel))
 			}
 		}
+		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
 		// keep looking healthy.
@@ -301,6 +312,95 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	}
 	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes,
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
+}
+
+// manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is
+// Critical. Pause has already happened. Checkpoint bytes never pass through the
+// controller: this carries the instruction and reads back a manifest, which
+// Section 9.2 then verifies before anything downstream may rely on it.
+func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
+	if r.App == nil || level != predict.LevelCritical || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
+		return
+	}
+	// Nothing more to do while this generation is verified.
+	if status.CheckpointState == "verified" && status.LastCheckpointGeneration >= status.CheckpointGeneration {
+		return
+	}
+	// A failing backend gets a capped number of attempts, then stays paused
+	// with the failure visible in status (Section 15).
+	if status.CheckpointState == "failed" && status.CheckpointAttempts >= maxCheckpointAttempts {
+		return
+	}
+
+	gen := status.CheckpointGeneration
+	if gen <= status.LastCheckpointGeneration {
+		gen = status.LastCheckpointGeneration + 1
+		if status.CheckpointGeneration != gen {
+			status.CheckpointAttempts = 0
+		}
+	}
+
+	ep := appclient.Endpoint{
+		PodIP:    pod.Status.PodIP,
+		Port:     policy.Spec.AppEndpoint.Port,
+		BasePath: policy.Spec.AppEndpoint.BasePath,
+	}
+	report, err := r.App.Checkpoint(ctx, ep, appclient.CheckpointRequest{
+		IncidentID: fmt.Sprintf("%s/checkpoint/%d", policy.UID, gen),
+		Generation: gen,
+		Bucket:     policy.Spec.Storage.Bucket,
+		Endpoint:   policy.Spec.Storage.Endpoint,
+	})
+
+	setInt64(&status.CheckpointGeneration, gen, changed)
+	if err != nil {
+		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointError, err.Error(), changed)
+		status.CheckpointAttempts++
+		*changed = true
+		r.event(policy, corev1.EventTypeWarning, "CheckpointFailed",
+			fmt.Sprintf("generation %d attempt %d: %v", gen, status.CheckpointAttempts, err))
+		return
+	}
+
+	level2, verifyErr := checkpoint.Verify(report, checkpoint.Expect{Generation: gen, WorkloadID: string(pod.UID)})
+	if verifyErr != nil {
+		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointError, verifyErr.Error(), changed)
+		status.CheckpointAttempts++
+		*changed = true
+		r.event(policy, corev1.EventTypeWarning, "CheckpointRejected",
+			fmt.Sprintf("generation %d: %v", gen, verifyErr))
+		return
+	}
+
+	setString(&status.CheckpointState, report.State, changed)
+	setString(&status.CheckpointLevel, level2.String(), changed)
+	setInt64(&status.CheckpointSizeBytes, report.SizeBytes, changed)
+	setString(&status.CheckpointError, "", changed)
+
+	if level2.AtLeast(checkpoint.LevelRestore) {
+		setString(&status.CheckpointState, "verified", changed)
+		setInt64(&status.LastCheckpointGeneration, gen, changed)
+		status.CheckpointAttempts = 0
+		*changed = true
+		r.event(policy, corev1.EventTypeNormal, "CheckpointVerified",
+			fmt.Sprintf("generation %d verified at level %s (%d bytes)", gen, level2, report.SizeBytes))
+	}
+}
+
+func setString(dst *string, v string, changed *bool) {
+	if *dst != v {
+		*dst = v
+		*changed = true
+	}
+}
+
+func setInt64(dst *int64, v int64, changed *bool) {
+	if *dst != v {
+		*dst = v
+		*changed = true
+	}
 }
 
 // act pauses or resumes the worst Pod on a phase change. Pause starts at

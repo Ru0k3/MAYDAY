@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -44,6 +45,11 @@ func (f *fakeApp) Pause(_ context.Context, ep appclient.Endpoint, id string) err
 func (f *fakeApp) Resume(_ context.Context, ep appclient.Endpoint, id string) error {
 	f.calls = append(f.calls, "resume "+ep.URL("resume")+" "+id)
 	return f.err
+}
+
+func (f *fakeApp) Checkpoint(_ context.Context, _ appclient.Endpoint, req appclient.CheckpointRequest) (appclient.CheckpointStatus, error) {
+	f.calls = append(f.calls, fmt.Sprintf("checkpoint %d", req.Generation))
+	return appclient.CheckpointStatus{}, f.err
 }
 
 func TestActOnTransitions(t *testing.T) {

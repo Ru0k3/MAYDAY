@@ -139,6 +139,33 @@ spec:
           status:
             description: status defines the observed state of StorageCheckpointPolicy
             properties:
+              checkpointAttempts:
+                description: CheckpointAttempts counts failed attempts for the current
+                  generation.
+                type: integer
+              checkpointError:
+                description: CheckpointError is the last failure reason, empty after
+                  success.
+                type: string
+              checkpointGeneration:
+                description: |-
+                  CheckpointGeneration is the generation currently being created or
+                  verified. It is 0 until the first Critical phase.
+                format: int64
+                type: integer
+              checkpointLevel:
+                description: |-
+                  CheckpointLevel is the highest verification level proven: none,
+                  transport, metadata, checksum, readback or restore (Section 9.2).
+                type: string
+              checkpointSizeBytes:
+                description: CheckpointSizeBytes is the size the app reported for
+                  the checkpoint.
+                format: int64
+                type: integer
+              checkpointState:
+                description: CheckpointState is the app's checkpoint state, or verified/failed.
+                type: string
               conditions:
                 description: |-
                   conditions represent the current state of the StorageCheckpointPolicy resource.

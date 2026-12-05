@@ -57,6 +57,43 @@ type incident struct {
 	IncidentID string `json:"incidentId"`
 }
 
+// CheckpointRequest asks the app to create checkpoint generation. The app
+// holds its own S3 credentials; the controller never sends them.
+type CheckpointRequest struct {
+	IncidentID string `json:"incidentId"`
+	Generation int64  `json:"generation"`
+	Bucket     string `json:"bucket,omitempty"`
+	Endpoint   string `json:"endpoint,omitempty"`
+}
+
+// Verification records how far the checkpoint has been proven, from a transport
+// acknowledgement up to an application-confirmed read-back (Section 9.2).
+type Verification struct {
+	Uploaded        bool `json:"uploaded"`
+	SizeMatches     bool `json:"sizeMatches"`
+	ChecksumMatches bool `json:"checksumMatches"`
+	ReadBack        bool `json:"readBack"`
+	AppConfirmed    bool `json:"appConfirmed"`
+	CandidatesSafe  bool `json:"candidatesSafe"`
+}
+
+// CheckpointStatus is the app's replayable answer for one generation. Long
+// work is asynchronous, so the controller polls this and never holds a request
+// open.
+type CheckpointStatus struct {
+	State        string       `json:"state"` // pending|creating|uploading|verifying|done|failed
+	IncidentID   string       `json:"incidentId,omitempty"`
+	Generation   int64        `json:"generation"`
+	WorkloadID   string       `json:"workloadId,omitempty"`
+	ObjectKey    string       `json:"objectKey,omitempty"`
+	ManifestKey  string       `json:"manifestKey,omitempty"`
+	SizeBytes    int64        `json:"sizeBytes,omitempty"`
+	Checksum     string       `json:"checksum,omitempty"`
+	CreatedAt    time.Time    `json:"createdAt,omitempty"`
+	Verification Verification `json:"verification"`
+	Error        string       `json:"error,omitempty"`
+}
+
 // Pause flips the app's draining flag. The call is idempotent; incidentID lets
 // the app deduplicate a retried request.
 func (c *Client) Pause(ctx context.Context, ep Endpoint, incidentID string) error {
@@ -68,28 +105,50 @@ func (c *Client) Resume(ctx context.Context, ep Endpoint, incidentID string) err
 	return c.post(ctx, ep, "resume", incidentID)
 }
 
+// Checkpoint begins a generation, or reports its status if it already began.
+func (c *Client) Checkpoint(ctx context.Context, ep Endpoint, req CheckpointRequest) (CheckpointStatus, error) {
+	var status CheckpointStatus
+	if err := c.postJSON(ctx, ep, "checkpoint", req, &status); err != nil {
+		return CheckpointStatus{}, err
+	}
+	return status, nil
+}
+
 func (c *Client) post(ctx context.Context, ep Endpoint, action, incidentID string) error {
+	return c.postJSON(ctx, ep, action, incident{IncidentID: incidentID}, nil)
+}
+
+// postJSON encodes req, posts it to action, and decodes a 2xx response into out
+// when out is non-nil.
+func (c *Client) postJSON(ctx context.Context, ep Endpoint, action string, req any, out any) error {
 	var body bytes.Buffer
-	if err := json.NewEncoder(&body).Encode(incident{IncidentID: incidentID}); err != nil {
+	if err := json.NewEncoder(&body).Encode(req); err != nil {
 		return err
 	}
 
 	url := ep.URL(action)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return fmt.Errorf("%s returned %s", url, resp.Status)
+	}
+	if out == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("%s: decode response: %w", url, err)
 	}
 	return nil
 }

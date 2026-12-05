@@ -29,8 +29,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Ru0k3/MAYDAY/internal/appclient"
 )
 
 type app struct {
@@ -38,6 +41,17 @@ type app struct {
 	dir      string
 	every    time.Duration
 	size     int64
+
+	// podUID is the workload identity the checkpoint reports; it comes from the
+	// Downward API so a replacement Pod cannot claim an older checkpoint.
+	podUID string
+	s3     s3Config
+
+	// writeMu quiesces the writer while a checkpoint is taken.
+	writeMu sync.Mutex
+
+	checkMu     sync.Mutex
+	checkpoints map[int64]appclient.CheckpointStatus
 
 	draining atomic.Bool
 }
@@ -50,7 +64,19 @@ func main() {
 	size := flag.Int64("size", 20<<20, "bytes written per image")
 	flag.Parse()
 
-	a := &app{basePath: *basePath, dir: *dir, every: *every, size: *size}
+	podUID := os.Getenv("MAYDAY_POD_UID")
+	if podUID == "" {
+		podUID, _ = os.Hostname()
+	}
+	a := &app{
+		basePath:    *basePath,
+		dir:         *dir,
+		every:       *every,
+		size:        *size,
+		podUID:      podUID,
+		s3:          s3ConfigFromEnv(),
+		checkpoints: map[int64]appclient.CheckpointStatus{},
+	}
 	if err := os.MkdirAll(a.dir, 0o755); err != nil {
 		log.Fatal(err)
 	}
@@ -65,6 +91,7 @@ func (a *app) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+a.basePath+"/pause", a.pause)
 	mux.HandleFunc("POST "+a.basePath+"/resume", a.resume)
+	mux.HandleFunc("POST "+a.basePath+"/checkpoint", a.checkpoint)
 	mux.HandleFunc("GET /readyz", a.ready)
 	mux.HandleFunc("GET /healthz", a.health)
 	return mux
@@ -73,6 +100,7 @@ func (a *app) routes() *http.ServeMux {
 func (a *app) pause(w http.ResponseWriter, r *http.Request) {
 	incident := decodeIncident(r)
 	a.draining.Store(true)
+	go a.warm()
 	log.Printf("paused incident=%s", incident)
 	writeJSON(w, http.StatusOK, map[string]any{"paused": true, "incidentId": incident})
 }
@@ -107,7 +135,10 @@ func (a *app) fill() {
 			time.Sleep(a.every)
 			continue
 		}
-		if err := a.writeImage(filepath.Join(a.dir, fmt.Sprintf("image-%d.jpg", i)), block); err != nil {
+		a.writeMu.Lock()
+		err := a.writeImage(filepath.Join(a.dir, fmt.Sprintf("image-%d.jpg", i)), block)
+		a.writeMu.Unlock()
+		if err != nil {
 			log.Printf("fill: %v", err)
 		}
 		time.Sleep(a.every)
