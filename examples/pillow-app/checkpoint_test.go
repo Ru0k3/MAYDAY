@@ -84,7 +84,7 @@ func TestListFilesAndWriteTar(t *testing.T) {
 		t.Fatalf("tar entries = %d, want %d", len(got), len(entries))
 	}
 	for i := range entries {
-		if got[i] != entries[i] {
+		if got[i].name != entries[i].name || got[i].size != entries[i].size {
 			t.Errorf("entry %d = %+v, want %+v", i, got[i], entries[i])
 		}
 	}

@@ -105,22 +105,93 @@ func (c *Client) Resume(ctx context.Context, ep Endpoint, incidentID string) err
 	return c.post(ctx, ep, "resume", incidentID)
 }
 
+// CleanupCandidate is one item the application offers for deletion (Section
+// 10.2). An old or large file is never a candidate on its own.
+type CleanupCandidate struct {
+	CleanupID        string `json:"cleanupId"`
+	WorkloadID       string `json:"workloadId,omitempty"`
+	Path             string `json:"path"`
+	Classification   string `json:"classification"`
+	SizeBytes        int64  `json:"sizeBytes"`
+	Generation       int64  `json:"generation"`
+	DependencyStatus string `json:"dependencyStatus"`
+	Approved         bool   `json:"approved"`
+}
+
+// CleanupManifest is the app's candidate list for a checkpoint generation.
+type CleanupManifest struct {
+	Generation int64              `json:"generation"`
+	Candidates []CleanupCandidate `json:"candidates"`
+}
+
+// CleanupLease freezes the candidate set while cleanup runs. If it expires,
+// deletion aborts (Section 10.3).
+type CleanupLease struct {
+	ID         string    `json:"id"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	Generation int64     `json:"generation"`
+}
+
+// CleanupRequest asks the app to execute cleanup under a lease.
+type CleanupRequest struct {
+	IncidentID string             `json:"incidentId"`
+	Lease      CleanupLease       `json:"lease"`
+	Candidates []CleanupCandidate `json:"candidates"`
+}
+
+// CleanupResult is the four-number reclamation report (Section 10.6).
+type CleanupResult struct {
+	LeaseID        string `json:"leaseId"`
+	CandidateBytes int64  `json:"candidateBytes"`
+	UnlinkedBytes  int64  `json:"unlinkedBytes"`
+	HeldOpenBytes  int64  `json:"heldOpenBytes"`
+	ReclaimedBytes int64  `json:"reclaimedBytes"`
+}
+
 // Checkpoint begins a generation, or reports its status if it already began.
 func (c *Client) Checkpoint(ctx context.Context, ep Endpoint, req CheckpointRequest) (CheckpointStatus, error) {
 	var status CheckpointStatus
-	if err := c.postJSON(ctx, ep, "checkpoint", req, &status); err != nil {
+	if err := postJSON(ctx, c.HTTP, ep, "checkpoint", req, &status); err != nil {
 		return CheckpointStatus{}, err
 	}
 	return status, nil
 }
 
+// CleanupCandidates fetches the app's candidate manifest for a generation.
+func (c *Client) CleanupCandidates(ctx context.Context, ep Endpoint, generation int64) (CleanupManifest, error) {
+	var manifest CleanupManifest
+	url := fmt.Sprintf("%s?generation=%d", ep.URL("cleanupcandidates"), generation)
+	if err := c.getJSON(ctx, url, &manifest); err != nil {
+		return CleanupManifest{}, err
+	}
+	return manifest, nil
+}
+
+// cleanupTimeout must exceed the tombstone grace plus the delete pass. The
+// controller's lease is two minutes, so a timed-out cleanup is replayed, not
+// repeated.
+const cleanupTimeout = 90 * time.Second
+
+// Cleanup asks the app to execute cleanup under a lease and returns the report.
+// It gets its own timeout: the shared pause/resume timeout is far too short for
+// a deletion pass.
+func (c *Client) Cleanup(ctx context.Context, ep Endpoint, req CleanupRequest) (CleanupResult, error) {
+	var result CleanupResult
+	slow := *c.HTTP
+	slow.Timeout = cleanupTimeout
+	if err := postJSON(ctx, &slow, ep, "cleanup", req, &result); err != nil {
+		return CleanupResult{}, err
+	}
+	return result, nil
+}
+
 func (c *Client) post(ctx context.Context, ep Endpoint, action, incidentID string) error {
-	return c.postJSON(ctx, ep, action, incident{IncidentID: incidentID}, nil)
+	return postJSON(ctx, c.HTTP, ep, action, incident{IncidentID: incidentID}, nil)
 }
 
 // postJSON encodes req, posts it to action, and decodes a 2xx response into out
 // when out is non-nil.
-func (c *Client) postJSON(ctx context.Context, ep Endpoint, action string, req any, out any) error {
+func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action string, req any, out any) error {
 	var body bytes.Buffer
 	if err := json.NewEncoder(&body).Encode(req); err != nil {
 		return err
@@ -133,7 +204,7 @@ func (c *Client) postJSON(ctx context.Context, ep Endpoint, action string, req a
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTP.Do(httpReq)
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
@@ -146,6 +217,28 @@ func (c *Client) postJSON(ctx context.Context, ep Endpoint, action string, req a
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("%s: decode response: %w", url, err)
+	}
+	return nil
+}
+
+// getJSON fetches url and decodes a 2xx response.
+func (c *Client) getJSON(ctx context.Context, url string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return fmt.Errorf("%s returned %s", url, resp.Status)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return fmt.Errorf("%s: decode response: %w", url, err)

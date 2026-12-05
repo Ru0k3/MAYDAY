@@ -140,6 +140,32 @@ type StorageCheckpointPolicyStatus struct {
 	// +optional
 	CheckpointError string `json:"checkpointError,omitempty"`
 
+	// LastCleanupGeneration is the generation whose cleanup finished.
+	// +optional
+	LastCleanupGeneration int64 `json:"lastCleanupGeneration,omitempty"`
+
+	// CleanupState is pending|done|failed for the current generation.
+	// +optional
+	CleanupState string `json:"cleanupState,omitempty"`
+
+	// CleanupAttempts counts failed cleanup attempts for the current generation.
+	// +optional
+	CleanupAttempts int `json:"cleanupAttempts,omitempty"`
+
+	// CleanupError is the last cleanup failure, empty after success.
+	// +optional
+	CleanupError string `json:"cleanupError,omitempty"`
+
+	// CleanupUsageBeforeBytes is the measured usage just before cleanup, so
+	// reclaimed bytes can be verified from the same accounting source.
+	// +optional
+	CleanupUsageBeforeBytes int64 `json:"cleanupUsageBeforeBytes,omitempty"`
+
+	// CleanupMeasured is true once reclaimed bytes came from the Summary API,
+	// not from the app's filesystem estimate.
+	// +optional
+	CleanupMeasured bool `json:"cleanupMeasured,omitempty"`
+
 	// LastCleanupReport is the last reclamation report.
 	// +optional
 	LastCleanupReport *CleanupReport `json:"lastCleanupReport,omitempty"`

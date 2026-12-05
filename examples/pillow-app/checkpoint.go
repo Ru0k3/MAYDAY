@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -213,7 +214,23 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 	}
 
 	a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) { s.State = "done" })
+	a.setEntries(gen, entries)
 	log.Printf("checkpoint %d done: %s (%d bytes, %s)", gen, objectKey, size, checksum)
+}
+
+func (a *app) setEntries(gen int64, entries []tarEntry) {
+	a.checkMu.Lock()
+	a.entries[gen] = entries
+	a.checkMu.Unlock()
+}
+
+// inode identifies the file the checkpoint captured, because a path alone can
+// be replaced between approval and deletion.
+func inode(info fs.FileInfo) uint64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return st.Ino
+	}
+	return 0
 }
 
 // readBack re-hashes the stored tar and walks its entries, comparing them with
@@ -252,8 +269,10 @@ func (a *app) readBack(ctx context.Context, client *minio.Client, bucket, key, c
 
 // tarEntry is one regular file in the checkpoint, by relative path.
 type tarEntry struct {
-	name string
-	size int64
+	name    string
+	size    int64
+	modTime time.Time
+	inode   uint64
 }
 
 // listFiles returns the regular files under dir and the exact tar size, so the
@@ -281,7 +300,7 @@ func listFiles(dir string) ([]tarEntry, int64, error) {
 		if err != nil {
 			return err
 		}
-		entries = append(entries, tarEntry{name: filepath.ToSlash(rel), size: info.Size()})
+		entries = append(entries, tarEntry{name: filepath.ToSlash(rel), size: info.Size(), modTime: info.ModTime(), inode: inode(info)})
 		total += 512 + (info.Size()+511)/512*512
 		return nil
 	})

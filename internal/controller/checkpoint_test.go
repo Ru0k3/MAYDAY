@@ -46,6 +46,14 @@ func (a *checkpointApp) Checkpoint(_ context.Context, _ appclient.Endpoint, req 
 	return status, a.err
 }
 
+func (a *checkpointApp) CleanupCandidates(_ context.Context, _ appclient.Endpoint, gen int64) (appclient.CleanupManifest, error) {
+	return appclient.CleanupManifest{Generation: gen}, nil
+}
+
+func (a *checkpointApp) Cleanup(_ context.Context, _ appclient.Endpoint, req appclient.CleanupRequest) (appclient.CleanupResult, error) {
+	return appclient.CleanupResult{LeaseID: req.Lease.ID}, nil
+}
+
 func verifiedStatus(workloadID string) appclient.CheckpointStatus {
 	return appclient.CheckpointStatus{
 		State:       "done",

@@ -166,6 +166,28 @@ spec:
               checkpointState:
                 description: CheckpointState is the app's checkpoint state, or verified/failed.
                 type: string
+              cleanupAttempts:
+                description: CleanupAttempts counts failed cleanup attempts for the
+                  current generation.
+                type: integer
+              cleanupError:
+                description: CleanupError is the last cleanup failure, empty after
+                  success.
+                type: string
+              cleanupMeasured:
+                description: |-
+                  CleanupMeasured is true once reclaimed bytes came from the Summary API,
+                  not from the app's filesystem estimate.
+                type: boolean
+              cleanupState:
+                description: CleanupState is pending|done|failed for the current generation.
+                type: string
+              cleanupUsageBeforeBytes:
+                description: |-
+                  CleanupUsageBeforeBytes is the measured usage just before cleanup, so
+                  reclaimed bytes can be verified from the same accounting source.
+                format: int64
+                type: integer
               conditions:
                 description: |-
                   conditions represent the current state of the StorageCheckpointPolicy resource.
@@ -245,6 +267,11 @@ spec:
               lastCheckpointGeneration:
                 description: LastCheckpointGeneration is the last verified checkpoint
                   generation.
+                format: int64
+                type: integer
+              lastCleanupGeneration:
+                description: LastCleanupGeneration is the generation whose cleanup
+                  finished.
                 format: int64
                 type: integer
               lastCleanupReport:

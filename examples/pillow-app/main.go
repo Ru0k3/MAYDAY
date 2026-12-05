@@ -41,6 +41,8 @@ type app struct {
 	dir      string
 	every    time.Duration
 	size     int64
+	// grace is how long a tombstoned file waits before the hard delete.
+	grace time.Duration
 
 	// podUID is the workload identity the checkpoint reports; it comes from the
 	// Downward API so a replacement Pod cannot claim an older checkpoint.
@@ -52,6 +54,13 @@ type app struct {
 
 	checkMu     sync.Mutex
 	checkpoints map[int64]appclient.CheckpointStatus
+	// entries is the file set each verified generation captured, so cleanup
+	// can only offer what the checkpoint actually holds.
+	entries map[int64][]tarEntry
+	// cleanupResults replays a completed cleanup whose response was lost. The
+	// lease ID is stable per generation, so a retry finds it here instead of
+	// reporting zeros for files that are already gone.
+	cleanupResults map[string]appclient.CleanupResult
 
 	draining atomic.Bool
 }
@@ -63,6 +72,7 @@ func main() {
 	every := flag.Duration("every", 2*time.Second, "delay between images")
 	size := flag.Int64("size", 20<<20, "bytes written per image")
 	prefill := flag.Int64("prefill", 0, "bytes to write before filling, for benchmarks")
+	grace := flag.Duration("cleanup-grace", 2*time.Second, "tombstone grace before hard delete")
 	flag.Parse()
 
 	podUID := os.Getenv("MAYDAY_POD_UID")
@@ -70,13 +80,16 @@ func main() {
 		podUID, _ = os.Hostname()
 	}
 	a := &app{
-		basePath:    *basePath,
-		dir:         *dir,
-		every:       *every,
-		size:        *size,
-		podUID:      podUID,
-		s3:          s3ConfigFromEnv(),
-		checkpoints: map[int64]appclient.CheckpointStatus{},
+		basePath:       *basePath,
+		dir:            *dir,
+		every:          *every,
+		size:           *size,
+		grace:          *grace,
+		podUID:         podUID,
+		s3:             s3ConfigFromEnv(),
+		checkpoints:    map[int64]appclient.CheckpointStatus{},
+		entries:        map[int64][]tarEntry{},
+		cleanupResults: map[string]appclient.CleanupResult{},
 	}
 	if err := os.MkdirAll(a.dir, 0o755); err != nil {
 		log.Fatal(err)
@@ -98,6 +111,8 @@ func (a *app) routes() *http.ServeMux {
 	mux.HandleFunc("POST "+a.basePath+"/pause", a.pause)
 	mux.HandleFunc("POST "+a.basePath+"/resume", a.resume)
 	mux.HandleFunc("POST "+a.basePath+"/checkpoint", a.checkpoint)
+	mux.HandleFunc("GET "+a.basePath+"/cleanupcandidates", a.cleanupCandidates)
+	mux.HandleFunc("POST "+a.basePath+"/cleanup", a.cleanup)
 	mux.HandleFunc("GET /readyz", a.ready)
 	mux.HandleFunc("GET /healthz", a.health)
 	return mux

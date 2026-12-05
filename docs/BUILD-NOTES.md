@@ -46,6 +46,10 @@ k3s v1.37.3+k3s1, single server node `k3d-mayday-server-0`, matches kubectl v1.3
   `-ldflags=-linkmode=internal`. With the external linker the process stalls in `D` state on
   this host under memory pressure; the project needs no cgo, and internal linking finishes
   in seconds.
+- `make lint` currently fails for a toolchain reason, not code: the custom golangci-lint
+  v2.13.1 typecheck importer caps Go export data at version 4, while Go 1.27.4 writes
+  version 5 (`cannot decode internal/goarch, export data version 5 ... maximum 4`).
+  `go vet` and `go test` are clean; treat lint as unavailable until the linter supports 1.27.
 
 ## Facts verified on the cluster (step 2)
 
@@ -146,6 +150,65 @@ status fields would persist (the API server silently drops unknown fields), and
 older than three poll intervals, so a replaced Pod cannot keep status and actions
 pointed at a dead IP.
 
+## Cleanup (step 7)
+
+- The executor lives in the example app for v0.1 (`examples/pillow-app/cleanup.go`),
+  not in a sidecar. Section 10.5 recommends the sidecar and Section 16.2 keeps
+  placement open, so this is a recorded choice, not a settled answer. The app owns
+  the single root it writes (`-dir`); the controller never widens it. `spec.cleanupRoots`
+  is not enforced by the controller yet because manifest paths are app-relative and
+  the app is the only executor; the root mapping belongs with the sidecar decision.
+- Contract spelling follows the guide: `GET /mayday/cleanupcandidates?generation=N`
+  and `POST /mayday/cleanup`. The app classifies every file the verified checkpoint
+  captured: `hard-linked`, `changed-since-checkpoint`, or `completed-output`. Only
+  the last is approved. Paths go through `os.Root`, so `..`, symlinks and escapes
+  are refused; hard links and unexpected file types are skipped.
+- Sequence: tombstone (rename into `.mayday/trash/<gen>/`) -> 2s grace -> revalidate
+  inode, size and modTime -> unlink. Every action is appended to
+  `.mayday/tombstones/<gen>-<lease>.jsonl`. A failed revalidation renames the file
+  back. The grace is a placeholder (`shortcut:` in the code) until real reader p99
+  timings exist.
+- The lease ID is stable per Policy UID and generation (`<uid>/<gen>`), so a retried
+  request after a timeout can discover the first result. The app caches completed
+  reclamation reports by lease ID. The first live run exposed both halves of this:
+  the shared 5s app-client timeout cut off an ~800MB cleanup that had actually
+  succeeded, and a retry with a fresh lease would have reported zero. Cleanup now
+  has its own 90s timeout, a stable lease, and the replay cache.
+- The controller records `cleanupUsageBeforeBytes` from the Summary API before the
+  delete pass and replaces the app's filesystem estimate with the measured drop on
+  the next poll (`cleanupMeasured`). A failed cleanup is retried from the
+  verified-checkpoint branch of `manageCheckpoint`, capped at three attempts.
+- Two cluster-only bugs: `cleanupMeasured` was in the Go type but missing from the
+  generated CRD, so the API server dropped it and the controller rewrote status every
+  poll (`make manifests` fixed it; re-apply the CRD before testing new status fields);
+  and the first retry logic was unreachable because the verified-checkpoint branch
+  returned before cleanup.
+
+## Benchmark 5 - verified reclamation (step 7)
+
+k3d, SeaweedFS, 1Gi Pod limit, 5s poll, 20MiB files every 3s. The app was prefilled
+to roughly the row's size, then left to fill until the controller paused it. "Measured
+reclaimed" is `cleanupUsageBeforeBytes - observedUsageBytes` from the Summary API,
+not the app's unlinked total.
+
+| Run | Checkpoint / candidates | Unlinked | Held open | Measured reclaimed | E_cleanup | Headroom H |
+|---|---|---|---|---|---|---|
+| 980MiB | 1,027,630,592 B / 1,027,604,480 B | 1,027,604,480 B | 0 | 1,006,596,096 B | 0.9796 | 1,073,643,520 B (~1023.9 MiB) |
+| 900MiB | 943,718,400 B | 943,718,400 B | 0 | 943,681,536 B | 0.99996 | 1,073,643,520 B (~1023.9 MiB) |
+| 240MiB | 251,658,240 B | 251,658,240 B | 0 | 230,662,144 B | 0.9166 | 1,073,655,808 B (~1023.9 MiB) |
+
+The 900MiB row is the tightest: the measured drop matches the candidate set within
+36,864 bytes. The 980MiB row is the post-fix run (stable lease, 90s cleanup timeout):
+E_cleanup reads 0.9796 because the last Summary sample was about one 20MiB file
+behind the manifest, the Section 10.6 lag the 240MiB row also shows (0.9166). Every
+approved byte was unlinked in all three runs. Waiting for a fresh sample after the
+pause would remove that lag; treat it as future work, not a reclamation failure.
+
+Cleanup window (checkpoint done -> cleanup done, includes the controller poll and the
+2s grace): 7.0s for the 980MiB and 900MiB runs, 16.5s for the 240MiB run. The 900MiB
+checkpoint took 97s in one run (about 9.7MB/s), far below the step-6 benchmark; the
+host was under load, and the numbers above are reclamation, not throughput.
+
 ## Status per build step
 
 | Step | State |
@@ -156,4 +219,6 @@ pointed at a dead IP.
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
 | 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
+| 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
+| 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
 

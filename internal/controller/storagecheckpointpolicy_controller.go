@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,9 @@ const (
 	// maxCheckpointAttempts stops a failing backend from being retried forever
 	// (Section 15: retry with a cap and a log).
 	maxCheckpointAttempts = 3
+	// cleanupLeaseDuration is how long the application may execute one cleanup.
+	// It must exceed the tombstone grace period plus the delete pass.
+	cleanupLeaseDuration = 2 * time.Minute
 )
 
 const (
@@ -79,6 +83,8 @@ type App interface {
 	Pause(ctx context.Context, ep appclient.Endpoint, incidentID string) error
 	Resume(ctx context.Context, ep appclient.Endpoint, incidentID string) error
 	Checkpoint(ctx context.Context, ep appclient.Endpoint, req appclient.CheckpointRequest) (appclient.CheckpointStatus, error)
+	CleanupCandidates(ctx context.Context, ep appclient.Endpoint, generation int64) (appclient.CleanupManifest, error)
+	Cleanup(ctx context.Context, ep appclient.Endpoint, req appclient.CleanupRequest) (appclient.CleanupResult, error)
 }
 
 // StorageCheckpointPolicyReconciler reconciles a StorageCheckpointPolicy object
@@ -247,6 +253,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.WindowSeconds = estimate.WindowSeconds
 			changed = true
 		}
+		verifyReclamation(status, &changed)
 
 		// shortcut: only the Pod-limit risk path is wired; node pressure needs
 		// verified kubelet thresholds (Sections 5.2 and 14.4).
@@ -324,8 +331,15 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 		policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
-	// Nothing more to do while this generation is verified.
+	// A verified generation may still need its cleanup retried. Without this,
+	// cleanup would run only on the reconcile that verified the checkpoint and
+	// a transient failure could never reach the attempt cap.
 	if status.CheckpointState == "verified" && status.LastCheckpointGeneration >= status.CheckpointGeneration {
+		if gen := status.LastCheckpointGeneration; status.LastCleanupGeneration < gen {
+			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
+			status.CleanupMeasured = false
+			r.manageCleanup(ctx, policy, status, pod, gen, changed)
+		}
 		return
 	}
 	// A failing backend gets a capped number of attempts, then stays paused
@@ -388,7 +402,120 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 		*changed = true
 		r.event(policy, corev1.EventTypeNormal, "CheckpointVerified",
 			fmt.Sprintf("generation %d verified at level %s (%d bytes)", gen, level2, report.SizeBytes))
+
+		// Cleanup runs once per verified generation, before any resume.
+		if status.LastCleanupGeneration < gen {
+			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
+			status.CleanupMeasured = false
+			r.manageCleanup(ctx, policy, status, pod, gen, changed)
+		}
 	}
+}
+
+// manageCleanup asks the application for its candidate manifest, sends only the
+// approved candidates back under a fencing lease, and records the four-number
+// reclamation report (Section 10).
+func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, gen int64, changed *bool) {
+	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
+		return
+	}
+	if status.CheckpointState != "verified" || status.LastCheckpointGeneration < gen {
+		return
+	}
+	if status.CleanupState == "failed" && status.CleanupAttempts >= maxCheckpointAttempts {
+		return
+	}
+
+	ep := appclient.Endpoint{
+		PodIP:    pod.Status.PodIP,
+		Port:     policy.Spec.AppEndpoint.Port,
+		BasePath: policy.Spec.AppEndpoint.BasePath,
+	}
+	manifest, err := r.App.CleanupCandidates(ctx, ep, gen)
+	if err != nil {
+		r.cleanupFailed(policy, status, gen, fmt.Errorf("candidate manifest: %w", err))
+		*changed = true
+		return
+	}
+	if manifest.Generation != gen {
+		r.cleanupFailed(policy, status, gen,
+			fmt.Errorf("manifest is for generation %d, want %d", manifest.Generation, gen))
+		*changed = true
+		return
+	}
+
+	var approved []appclient.CleanupCandidate
+	for _, c := range manifest.Candidates {
+		if !c.Approved || c.Generation != gen {
+			continue
+		}
+		// The executor enforces the same rules; a path that is not local is
+		// never sent, so a bad manifest cannot widen the blast radius.
+		if !filepath.IsLocal(c.Path) {
+			r.event(policy, corev1.EventTypeWarning, "CleanupCandidateRejected",
+				fmt.Sprintf("generation %d: refusing non-local path %q", gen, c.Path))
+			continue
+		}
+		if c.WorkloadID != "" && c.WorkloadID != string(pod.UID) {
+			r.event(policy, corev1.EventTypeWarning, "CleanupCandidateRejected",
+				fmt.Sprintf("generation %d: candidate for workload %q, not %q", gen, c.WorkloadID, pod.UID))
+			continue
+		}
+		approved = append(approved, c)
+	}
+
+	// The lease ID is stable per Policy and generation: a retried request after
+	// a timeout must discover that the first call already succeeded (Section 11).
+	lease := appclient.CleanupLease{
+		ID:         fmt.Sprintf("%s/%d", policy.UID, gen),
+		ExpiresAt:  time.Now().Add(cleanupLeaseDuration).UTC(),
+		Generation: gen,
+	}
+	result, err := r.App.Cleanup(ctx, ep, appclient.CleanupRequest{
+		IncidentID: fmt.Sprintf("%s/cleanup/%d", policy.UID, gen),
+		Lease:      lease,
+		Candidates: approved,
+	})
+	if err != nil {
+		r.cleanupFailed(policy, status, gen, err)
+		*changed = true
+		return
+	}
+	if result.LeaseID != lease.ID {
+		r.cleanupFailed(policy, status, gen,
+			fmt.Errorf("stale cleanup report: lease %q, want %q", result.LeaseID, lease.ID))
+		*changed = true
+		return
+	}
+	if result.UnlinkedBytes < 0 || result.HeldOpenBytes < 0 ||
+		result.HeldOpenBytes > result.UnlinkedBytes || result.ReclaimedBytes < 0 {
+		r.cleanupFailed(policy, status, gen, fmt.Errorf("impossible reclamation report: %+v", result))
+		*changed = true
+		return
+	}
+
+	setInt64(&status.LastCleanupGeneration, gen, changed)
+	setString(&status.CleanupState, "done", changed)
+	setString(&status.CleanupError, "", changed)
+	status.CleanupAttempts = 0
+	status.LastCleanupReport = &storagev1alpha1.CleanupReport{
+		CandidateBytes: result.CandidateBytes,
+		UnlinkedBytes:  result.UnlinkedBytes,
+		HeldOpenBytes:  result.HeldOpenBytes,
+		ReclaimedBytes: result.ReclaimedBytes,
+	}
+	*changed = true
+	r.event(policy, corev1.EventTypeNormal, "CleanupCompleted",
+		fmt.Sprintf("generation %d: candidates=%d unlinked=%d heldOpen=%d reclaimed=%d",
+			gen, result.CandidateBytes, result.UnlinkedBytes, result.HeldOpenBytes, result.ReclaimedBytes))
+}
+
+func (r *StorageCheckpointPolicyReconciler) cleanupFailed(policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, gen int64, err error) {
+	status.CleanupState = "failed"
+	status.CleanupError = err.Error()
+	status.CleanupAttempts++
+	r.event(policy, corev1.EventTypeWarning, "CleanupFailed",
+		fmt.Sprintf("generation %d attempt %d: %v", gen, status.CleanupAttempts, err))
 }
 
 func setString(dst *string, v string, changed *bool) {
@@ -403,6 +530,26 @@ func setInt64(dst *int64, v int64, changed *bool) {
 		*dst = v
 		*changed = true
 	}
+}
+
+// verifyReclamation replaces the app's filesystem estimate with the drop the
+// Summary API reports, the headline number in Section 10.6.
+//
+// shortcut: the drop is attributed to the last cleanup while the same Pod is
+// observed; multi-Pod attribution waits for per-Pod cleanup state.
+func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, changed *bool) {
+	if status.CleanupState != "done" || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
+		return
+	}
+	after := status.ObservedUsageBytes
+	if after >= status.CleanupUsageBeforeBytes {
+		return
+	}
+	// The Summary API is the headline number; the app's unlinked bytes are
+	// kept separately because accounting can disagree with the filesystem.
+	status.LastCleanupReport.ReclaimedBytes = status.CleanupUsageBeforeBytes - after
+	status.CleanupMeasured = true
+	*changed = true
 }
 
 // act pauses or resumes the worst Pod on a phase change. Pause starts at

@@ -52,6 +52,16 @@ func (f *fakeApp) Checkpoint(_ context.Context, _ appclient.Endpoint, req appcli
 	return appclient.CheckpointStatus{}, f.err
 }
 
+func (f *fakeApp) CleanupCandidates(_ context.Context, _ appclient.Endpoint, gen int64) (appclient.CleanupManifest, error) {
+	f.calls = append(f.calls, fmt.Sprintf("cleanupcandidates %d", gen))
+	return appclient.CleanupManifest{Generation: gen}, f.err
+}
+
+func (f *fakeApp) Cleanup(_ context.Context, _ appclient.Endpoint, req appclient.CleanupRequest) (appclient.CleanupResult, error) {
+	f.calls = append(f.calls, fmt.Sprintf("cleanup %d", req.Lease.Generation))
+	return appclient.CleanupResult{LeaseID: req.Lease.ID}, f.err
+}
+
 func TestActOnTransitions(t *testing.T) {
 	policy := &storagev1alpha1.StorageCheckpointPolicy{
 		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-1")},
