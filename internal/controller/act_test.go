@@ -87,7 +87,8 @@ func TestActOnTransitions(t *testing.T) {
 		{"resumes at normal", predict.LevelCritical, predict.LevelNormal, "resume"},
 		{"notice does not pause", predict.LevelNotice, predict.LevelNormal, ""},
 		{"normal does not act", predict.LevelNormal, predict.LevelNormal, ""},
-		{"recovery keeps the pause", predict.LevelCritical, predict.LevelRecovery, ""},
+		{"recovery resumes the ramp", predict.LevelCritical, predict.LevelRecovery, "resume"},
+		{"recovery re-pauses on new risk", predict.LevelRecovery, predict.LevelCritical, "pause"},
 	}
 
 	for _, tt := range tests {

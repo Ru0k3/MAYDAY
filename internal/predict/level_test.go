@@ -56,6 +56,8 @@ func TestNextLevel(t *testing.T) {
 		{"crossed threshold is critical", LevelNormal, Risk{UsageBytes: 1000, ThresholdBytes: 1000}, LevelCritical},
 		{"unknown TTE holds normal", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000}, LevelNormal},
 		{"unknown TTE holds warning", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000}, LevelWarning},
+		{"unknown TTE with a good estimate is safe", LevelCritical, Risk{UsageBytes: 100, ThresholdBytes: 1000, Quality: QualityOK}, LevelNormal},
+		{"stale estimate holds warning", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, Quality: QualityStale}, LevelWarning},
 		{"warning holds inside hysteresis", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(100)}, LevelWarning},
 		{"warning drops to notice", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(106)}, LevelNotice},
 		{"critical holds inside hysteresis", LevelCritical, Risk{UsageBytes: 900, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(80)}, LevelCritical},

@@ -43,6 +43,28 @@ type app struct {
 	size     int64
 	// grace is how long a tombstoned file waits before the hard delete.
 	grace time.Duration
+	// block is the reusable payload every write copies.
+	block []byte
+	// fillEnabled runs the background writer; flood tests drive intake instead.
+	fillEnabled bool
+
+	// maxInflight caps concurrent jobs. rampHold is the Section 8.4 step
+	// duration after a resume; zero disables the ramp.
+	maxInflight int
+	rampHold    time.Duration
+	// jobTime models processing cost: the job holds its slot at least this
+	// long, so the resume ramp meters throughput, not just concurrency.
+	jobTime    time.Duration
+	intakeMu   sync.Mutex
+	inflight   int
+	rampStep   int
+	rampActive bool
+	rampGen    int
+
+	// uploads replays a retried write. Idempotency-Key is the map key.
+	uploadMu  sync.Mutex
+	uploads   map[string]int
+	uploadSeq atomic.Int64
 
 	// podUID is the workload identity the checkpoint reports; it comes from the
 	// Downward API so a replacement Pod cannot claim an older checkpoint.
@@ -73,6 +95,10 @@ func main() {
 	size := flag.Int64("size", 20<<20, "bytes written per image")
 	prefill := flag.Int64("prefill", 0, "bytes to write before filling, for benchmarks")
 	grace := flag.Duration("cleanup-grace", 2*time.Second, "tombstone grace before hard delete")
+	fill := flag.Bool("fill", true, "run the background writer")
+	maxInflight := flag.Int("max-inflight", 4, "concurrent jobs allowed at full speed")
+	rampHold := flag.Duration("ramp-hold", 5*time.Second, "how long each resume ramp step holds; 0 disables the ramp")
+	jobTime := flag.Duration("job-time", 0, "minimum duration of one upload job, simulating processing")
 	flag.Parse()
 
 	podUID := os.Getenv("MAYDAY_POD_UID")
@@ -85,6 +111,12 @@ func main() {
 		every:          *every,
 		size:           *size,
 		grace:          *grace,
+		block:          make([]byte, 1<<20),
+		fillEnabled:    *fill,
+		maxInflight:    *maxInflight,
+		rampHold:       *rampHold,
+		jobTime:        *jobTime,
+		uploads:        map[string]int{},
 		podUID:         podUID,
 		s3:             s3ConfigFromEnv(),
 		checkpoints:    map[int64]appclient.CheckpointStatus{},
@@ -99,7 +131,9 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	go a.fill()
+	if a.fillEnabled {
+		go a.fill()
+	}
 
 	log.Printf("pillow-app listening on %s base=%s dir=%s", *addr, *basePath, *dir)
 	log.Fatal(http.ListenAndServe(*addr, a.routes()))
@@ -110,6 +144,7 @@ func (a *app) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+a.basePath+"/pause", a.pause)
 	mux.HandleFunc("POST "+a.basePath+"/resume", a.resume)
+	mux.HandleFunc("POST "+a.basePath+"/upload", a.upload)
 	mux.HandleFunc("POST "+a.basePath+"/checkpoint", a.checkpoint)
 	mux.HandleFunc("GET "+a.basePath+"/cleanupcandidates", a.cleanupCandidates)
 	mux.HandleFunc("POST "+a.basePath+"/cleanup", a.cleanup)
@@ -121,6 +156,7 @@ func (a *app) routes() *http.ServeMux {
 func (a *app) pause(w http.ResponseWriter, r *http.Request) {
 	incident := decodeIncident(r)
 	a.draining.Store(true)
+	a.stopRamp()
 	go a.warm()
 	log.Printf("paused incident=%s", incident)
 	writeJSON(w, http.StatusOK, map[string]any{"paused": true, "incidentId": incident})
@@ -129,6 +165,7 @@ func (a *app) pause(w http.ResponseWriter, r *http.Request) {
 func (a *app) resume(w http.ResponseWriter, r *http.Request) {
 	incident := decodeIncident(r)
 	a.draining.Store(false)
+	a.startRamp()
 	log.Printf("resumed incident=%s", incident)
 	writeJSON(w, http.StatusOK, map[string]any{"paused": false, "incidentId": incident})
 }
@@ -149,16 +186,23 @@ func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 }
 
 // fill writes new images until draining is set, then stops without exiting.
+// It takes the same admission slots as uploads, so the resume ramp meters both.
 func (a *app) fill() {
-	block := make([]byte, 1<<20)
 	for i := 0; ; i++ {
-		if a.draining.Load() {
+		if a.draining.Load() || !a.admit() {
 			time.Sleep(a.every)
 			continue
 		}
 		a.writeMu.Lock()
-		err := a.writeImage(filepath.Join(a.dir, fmt.Sprintf("image-%d.jpg", i)), block)
+		if a.draining.Load() {
+			a.writeMu.Unlock()
+			a.release()
+			time.Sleep(a.every)
+			continue
+		}
+		err := a.writeImage(filepath.Join(a.dir, fmt.Sprintf("image-%d.jpg", i)), a.block)
 		a.writeMu.Unlock()
+		a.release()
 		if err != nil {
 			log.Printf("fill: %v", err)
 		}
@@ -171,6 +215,9 @@ func (a *app) writeImage(path string, block []byte) error {
 }
 
 func (a *app) writeSized(path string, block []byte, size int64) error {
+	if len(block) == 0 {
+		block = make([]byte, 1<<20)
+	}
 	f, err := os.Create(path)
 	if err != nil {
 		return err

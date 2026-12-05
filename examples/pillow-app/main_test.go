@@ -28,7 +28,15 @@ import (
 
 func newTestApp(t *testing.T) (*app, *httptest.Server) {
 	t.Helper()
-	a := &app{basePath: "/mayday", dir: t.TempDir(), every: 5 * time.Millisecond, size: 1 << 10}
+	a := &app{
+		basePath:    "/mayday",
+		dir:         t.TempDir(),
+		every:       5 * time.Millisecond,
+		size:        1 << 10,
+		block:       make([]byte, 1<<10),
+		maxInflight: 1,
+		uploads:     map[string]int{},
+	}
 	go a.fill()
 	srv := httptest.NewServer(a.routes())
 	t.Cleanup(srv.Close)

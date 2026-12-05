@@ -55,6 +55,12 @@ const (
 	historyRetention = 5 * time.Minute
 	// estimateInsufficient is the honest quality when no estimate can be made.
 	estimateInsufficient = predict.QualityInsufficient
+	// recoverySettle is how long Recovery waits after reclamation before it
+	// returns to Normal, covering the app's own resume ramp.
+	//
+	// shortcut: the contract has no ramp-complete signal, so this is a fixed
+	// window rather than the app's actual ramp length (Section 8.4).
+	recoverySettle = 30 * time.Second
 )
 
 // shortcut: phase timings are placeholders until steps 5-7 measure pause,
@@ -265,11 +271,22 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			UsageBytes:             usedBytes,
 			ThresholdBytes:         threshold,
 			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
+			Quality:                estimate.Quality,
 		}, warningConfig)
+		nextLevel = holdIncompleteIntervention(oldLevel, nextLevel, status)
+		nextLevel, enteredRecovery := applyRecovery(oldLevel, nextLevel, status, now)
+		if enteredRecovery {
+			started := metav1.NewTime(now)
+			status.RecoveryStartedAt = &started
+			changed = true
+		}
 		if predict.Level(status.Phase) != nextLevel {
 			status.Phase = string(nextLevel)
 			changed = true
 			if oldLevel != nextLevel {
+				if beginNewGeneration(status, nextLevel) {
+					changed = true
+				}
 				r.act(ctx, policy, worst, oldLevel, nextLevel)
 				eventType := corev1.EventTypeNormal
 				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
@@ -553,8 +570,8 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 }
 
 // act pauses or resumes the worst Pod on a phase change. Pause starts at
-// Warning; once paused it holds through Notice and resumes only at Normal, so a
-// reading on the boundary cannot flap the app. Recovery is paused too.
+// Warning; once paused it holds through Notice. Recovery resumes the app so its
+// own ramp can run, and a new risk pauses it again (Section 8.4).
 //
 // shortcut: only the worst Pod is acted on, and a failed call is not retried
 // until the next transition. Multi-Pod action tracking arrives with the
@@ -569,8 +586,8 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 		BasePath: policy.Spec.AppEndpoint.BasePath,
 	}
 
-	wasPaused := from == predict.LevelWarning || from == predict.LevelCritical || from == predict.LevelRecovery
-	paused := to == predict.LevelWarning || to == predict.LevelCritical || to == predict.LevelRecovery ||
+	wasPaused := from == predict.LevelWarning || from == predict.LevelCritical
+	paused := to == predict.LevelWarning || to == predict.LevelCritical ||
 		(wasPaused && to == predict.LevelNotice)
 
 	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, to, time.Now().UnixNano())
@@ -592,6 +609,80 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 		r.event(policy, corev1.EventTypeNormal, "Resumed",
 			fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
 	}
+}
+
+// beginNewGeneration rotates the checkpoint generation when a new crisis
+// arrives after a completed reclamation. The previous generation is verified
+// and its files are gone, so reusing it would skip both checkpoint and cleanup.
+func beginNewGeneration(status *storagev1alpha1.StorageCheckpointPolicyStatus, level predict.Level) bool {
+	if level != predict.LevelWarning && level != predict.LevelCritical {
+		return false
+	}
+	if status.CheckpointState != "verified" || status.CleanupState != "done" ||
+		!status.CleanupMeasured || status.LastCleanupGeneration < status.CheckpointGeneration {
+		return false
+	}
+	status.CheckpointGeneration++
+	status.CheckpointState = ""
+	status.CheckpointError = ""
+	status.CheckpointAttempts = 0
+	status.CleanupState = ""
+	status.CleanupError = ""
+	status.CleanupAttempts = 0
+	status.CleanupMeasured = false
+	status.RecoveryStartedAt = nil
+	return true
+}
+
+// holdIncompleteIntervention keeps a paused workload paused on a flat reading
+// until its checkpoint is verified and cleaned up (Section 7). A lull during a
+// long checkpoint is not recovery; resuming there would restart the fill and
+// certify a checkpoint the app no longer confirms.
+func holdIncompleteIntervention(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus) predict.Level {
+	if old != predict.LevelWarning && old != predict.LevelCritical {
+		return next
+	}
+	if status.CheckpointGeneration == 0 {
+		return next
+	}
+	complete := status.CheckpointState == "verified" &&
+		status.LastCleanupGeneration >= status.CheckpointGeneration &&
+		status.CleanupMeasured
+	if complete || phaseSeverity(next) >= phaseSeverity(old) {
+		return next
+	}
+	return old
+}
+
+func phaseSeverity(level predict.Level) int {
+	switch level {
+	case predict.LevelCritical:
+		return 3
+	case predict.LevelWarning:
+		return 2
+	case predict.LevelNotice:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// applyRecovery layers the Section 7 Recovery state on the prediction. Recovery
+// is the resume ramp, not a risk level: it begins after reclamation is measured
+// and the risk has cleared, and ends after the settle window so the app has
+// time to ramp back on its own.
+func applyRecovery(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus, now time.Time) (predict.Level, bool) {
+	cleared := next == predict.LevelNormal || next == predict.LevelNotice
+	if (old == predict.LevelWarning || old == predict.LevelCritical) &&
+		status.CleanupState == "done" && status.CleanupMeasured &&
+		status.LastCleanupGeneration >= status.CheckpointGeneration && cleared {
+		return predict.LevelRecovery, true
+	}
+	if old == predict.LevelRecovery && next == predict.LevelRecovery &&
+		status.RecoveryStartedAt != nil && now.Sub(status.RecoveryStartedAt.Time) >= recoverySettle {
+		return predict.LevelNormal, false
+	}
+	return next, false
 }
 
 // thresholdBytes is the lower of the Pod's own limit and the Policy ceiling.

@@ -56,6 +56,10 @@ type Risk struct {
 	UsageBytes             int64
 	ThresholdBytes         int64
 	TimeToThresholdSeconds *float64
+	// Quality is the Estimate quality behind the TTE. A nil TTE means "not
+	// growing" only when the estimate is ok; stale or thin data keeps the
+	// current level.
+	Quality string
 }
 
 // NextLevel applies the warning rule with hysteresis: escalation is immediate,
@@ -86,21 +90,26 @@ func NextLevel(current Level, risk Risk, cfg WarningConfig) Level {
 		tte = *risk.TimeToThresholdSeconds
 	}
 
+	// A flat or falling series has no finite TTE. That is evidence of safety
+	// only when the estimate itself is trustworthy; stale or thin data keeps
+	// the level it has.
+	unknownIsSafe := !known && risk.Quality == QualityOK
+
 	switch current {
 	case LevelCritical:
 		// Stay critical until usage has actually fallen, not just the slope.
 		if risk.ThresholdBytes > 0 && risk.UsageBytes >= int64(0.95*float64(risk.ThresholdBytes)) {
 			return LevelCritical
 		}
-		if !known || tte <= 1.5*required {
+		if !unknownIsSafe && (!known || tte <= 1.5*required) {
 			return LevelCritical
 		}
 	case LevelWarning:
-		if !known || tte <= 1.5*warning {
+		if !unknownIsSafe && (!known || tte <= 1.5*warning) {
 			return LevelWarning
 		}
 	case LevelNotice:
-		if !known || tte <= 3*warning {
+		if !unknownIsSafe && (!known || tte <= 3*warning) {
 			return LevelNotice
 		}
 	}

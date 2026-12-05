@@ -73,6 +73,10 @@ type StorageCheckpointPolicyStatus struct {
 	// +kubebuilder:validation:Enum=Normal;Notice;Warning;Critical;Recovery
 	Phase string `json:"phase,omitempty"`
 
+	// RecoveryStartedAt is when Recovery began after verified reclamation.
+	// +optional
+	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
+
 	// ObservedPod is the selected Pod this status describes: the worst Pod
 	// (highest share of its limit, bytes when no limit is set). Per-Pod detail
 	// stays in events and logs.

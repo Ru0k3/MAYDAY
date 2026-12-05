@@ -209,6 +209,75 @@ Cleanup window (checkpoint done -> cleanup done, includes the controller poll an
 checkpoint took 97s in one run (about 9.7MB/s), far below the step-6 benchmark; the
 host was under load, and the numbers above are reclamation, not throughput.
 
+## Slow resume ramp + retry budget (step 8)
+
+- The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
+  4, so 1/2/4) and holds each step for `-ramp-hold` (default 5s). A pause cancels
+  the ramp; the next resume starts again at step one. Admission is a semaphore
+  outside the writer lock, and a request admitted before a pause re-checks
+  `draining` under `writeMu`, so it cannot write after the writer has been
+  quiesced. There is no unbounded queue: excess work is refused, not parked in
+  the Pod (Section 8.4).
+- Intake is `POST /mayday/upload` with an optional `Idempotency-Key`; a replay
+  returns the first outcome instead of writing again. Full or ramping intake
+  answers `429`, draining answers `503`, both with `Retry-After: 1`.
+- The controller enters `Recovery` only when the checkpoint is `verified`, cleanup
+  is `done` and `cleanupMeasured`, and the prediction has cleared to Normal or
+  Notice. Resume is called on `Warning/Critical -> Recovery`; `Recovery -> Normal`
+  happens after a 30s settle. The settle is a fixed window because the app
+  contract has no ramp-complete signal (`shortcut:` in the code). A new
+  Warning/Critical out of Recovery pauses the workload again.
+- Two fixes came out of the live runs. `holdIncompleteIntervention` keeps a
+  paused workload paused on a flat reading until checkpoint and cleanup are
+  measured: a lull during a long checkpoint is not recovery, and resuming there
+  would certify a checkpoint the app no longer confirms. `beginNewGeneration`
+  rotates the checkpoint generation when a new crisis arrives after a completed
+  reclamation, so a verified generation whose files are gone is not reused.
+  `predict.Risk.Quality` now gates nil-TTE de-escalation: only an `ok` estimate
+  may treat a missing TTE as "not growing".
+- The flood client is `examples/pillow-app/flood`. It follows the Section 8.4
+  client guidance: full-jitter exponential backoff (30s cap), `Retry-After`,
+  and a token-bucket retry budget of about 10% of the offered jobs refilled over
+  five seconds. The budget waits up to 25s for a token rather than dropping the
+  retry immediately; a job is shed only at the 40-attempt cap. Every job carries
+  an idempotency key, and the client reports `ok/shed/retries` instead of hiding
+  what was given up.
+
+### Flood runs
+
+Harness: k3d, SeaweedFS, 4Gi ephemeral limit, 1GiB prefill, 30 jobs of 20MiB
+(`-fill=false -job-time=2s -max-inflight=4 -ramp-hold=5s`), client
+`-jobs=30 -concurrency=8 -pace=1s -attempts=40`. Recovery is driven by the
+Summary API, so the measured drop, not the app's unlink time, starts the ramp.
+
+| Run | Client | Checkpoint / candidates | Unlinked | Measured reclaimed | Usage after | Phase path | Restarts |
+|---|---|---|---|---|---|---|---|
+| pass1 | 30 ok, 0 shed, 36 retries, 1m08s | 1,702,930,432 / 1,702,887,424 B | 1,702,887,424 B | 1,702,838,272 B (E_cleanup 0.99997) | 110,592 B | Critical -> Recovery -> Normal | 0 |
+| pass2 | 30 ok, 0 shed, 37 retries, 1m07s | 1,702,930,432 / 1,702,887,424 B | 1,702,887,424 B | 1,702,838,272 B (E_cleanup 0.99997) | 110,592 B | Critical -> Recovery -> Normal | 0 |
+
+The two runs are byte-identical because the prefill and job sizes are
+deterministic. Both kept generation 1, logged `1/4 -> 2/4 -> 4/4` on resume, had
+no second Critical and no container restart. Pass 1 timing: pause 20:16:30,
+checkpoint done 20:17:37 (67s), cleanup done 20:17:43 (6s), measured drop and
+Recovery 20:18:44 (61s after cleanup), ramp complete 20:18:59, Normal 20:19:14.
+Pass 2: pause 20:21:40, checkpoint done 20:22:20 (41s), cleanup 20:22:23,
+Recovery 20:23:34, ramp complete 20:23:49.
+
+The Summary API reported the pre-cleanup usage for about a minute after the
+unlink (emptyDir stats lag), so Recovery started when the measured drop appeared,
+not when the app finished deleting. E_cleanup still compares that drop with the
+candidate set and is 0.99997; the 49,152-byte difference is manifest/metadata,
+not a missed file.
+
+Calibration matters more than the ramp here. Thirty jobs (600MiB) fit inside the
+checkpoint window at this threshold. A 60-job variant (1.2GiB) legitimately
+re-entered Critical after resume and the controller rotated to generation 2;
+that is the intended new-incident behaviour, not a step-8 failure, but it is not
+the pass condition either. The 4Gi limit is a test setting: on a 1Gi limit the
+same few pending jobs can re-enter Critical after resume (Section 10.6). A 3GiB
+prefill also exceeded the app's original 30s liveness start window and restarted
+it; the harness now prefills 1GiB and sets `initialDelaySeconds: 180`.
+
 ## Status per build step
 
 | Step | State |
@@ -221,4 +290,5 @@ host was under load, and the numbers above are reclamation, not throughput.
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
+| 8. Slow resume + retry budget | done: the example app ramps intake 10% -> 50% -> 100% in 5s steps; `Recovery` gates resume on verified + measured cleanup and returns to Normal after a 30s settle; the flood client ships full-jitter backoff, `Retry-After`, a ~10% retry budget and idempotency keys. Two 30-job flood runs passed with no second Critical and 0 restarts (section above). |
 

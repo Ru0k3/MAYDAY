@@ -317,6 +317,11 @@ spec:
                 - Critical
                 - Recovery
                 type: string
+              recoveryStartedAt:
+                description: RecoveryStartedAt is when Recovery began after verified
+                  reclamation.
+                format: date-time
+                type: string
               sampleCount:
                 description: SampleCount is the number of samples in the estimate's
                   window.

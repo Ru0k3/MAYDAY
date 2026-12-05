@@ -558,13 +558,15 @@ The project aims to improve application resilience and reduce avoidable work los
 
 ## 16. Current Project Status
 
-**Current stage: checkpoint and cleanup (build step 7).**
+**Current stage: slow resume and flood behaviour (build step 8).**
 
 The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus an Algorithm A estimate (growth velocity, time to threshold, quality) to the Policy status. The status also carries the workflow phase (`Normal`, `Notice`, `Warning`, `Critical`, `Recovery`), derived from the warning rule with hysteresis; events fire only on phase changes. On a transition to Warning or worse the controller calls the application's pause endpoint, and it resumes the app when the phase returns to Normal.
 
 Checkpointing and cleanup are wired: the app uploads its checkpoint directly to the S3-compatible backend and the controller verifies it up to the `restore` level. For a verified generation the app offers a cleanup manifest, the controller sends only approved, unchanged, local candidates back under a stable lease, and the app tombstones, revalidates and deletes them. The Policy status carries the four-number reclamation report, with the Summary API drop as the measured headline. `examples/pillow-app` implements the contract, the readiness split and the safe executor.
 
-The next step is the slow-resume ramp and the flood test (Section 8.4, build step 8). The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
+Resume is a ramp, not a switch: after a measured cleanup the controller enters `Recovery`, calls resume, and returns to `Normal` after a 30s settle. The example app reopens intake at 10% -> 50% -> 100% of its in-flight cap, and `examples/pillow-app/flood` is the client that backs off with full jitter, honours `Retry-After`, spends a ~10% retry budget and sends idempotency keys. Two 30-job flood runs passed with no second Critical and no restarts.
+
+The next step is Helm packaging and install docs (Section 12, build step 9); Benchmark 4 measures the controller's overhead against the budget. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
 
 ---
 
