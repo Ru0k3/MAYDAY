@@ -164,6 +164,9 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 	}
 
 	measurementFailed := r.sample(ctx, policy, pods.Items, interval)
+	// Prune here, not in sample: sample returns early when Usage is nil,
+	// and dead Pod series must not leak even on that path.
+	r.samples.prune(time.Now().Add(-historyRetention))
 	r.publishWorst(ctx, policy, pods.Items, interval)
 
 	// A dead node gets hammered at full poll rate otherwise; back off to
@@ -217,7 +220,6 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 		}
 	}
 
-	r.samples.prune(now.Add(-historyRetention))
 	return failed
 }
 
