@@ -150,6 +150,12 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 		r.event(policy, corev1.EventTypeWarning, "InvalidSelector", err.Error())
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
+	if selector.Empty() {
+		err := fmt.Errorf("selector is empty; it would match every Pod in the namespace")
+		log.Error(err, "Invalid Pod selector")
+		r.event(policy, corev1.EventTypeWarning, "InvalidSelector", err.Error())
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
 
 	// Watch-fed cache read, never an API list per tick.
 	pods := &corev1.PodList{}
@@ -792,7 +798,9 @@ func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, 
 	for i := range policies.Items {
 		policy := &policies.Items[i]
 		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
-		if err != nil || !selector.Matches(labels.Set(pod.Labels)) {
+		// An empty selector matches every Pod; Reconcile rejects it, so do
+		// not enqueue it on every Pod event either.
+		if err != nil || selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
 			continue
 		}
 		requests = append(requests, reconcile.Request{

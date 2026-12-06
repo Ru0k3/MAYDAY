@@ -209,6 +209,40 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
 	})
 
+	It("rejects an empty selector instead of matching every Pod", func() {
+		empty := &storagev1alpha1.StorageCheckpointPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "empty-selector", Namespace: namespace},
+			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
+				Selector: metav1.LabelSelector{},
+				Storage: storagev1alpha1.StorageRef{
+					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
+				},
+				AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080},
+			},
+		}
+		Expect(k8sClient.Create(ctx, empty)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, empty))).To(Succeed())
+		})
+
+		events := &stubEvents{}
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: events,
+			Usage: stubUsage{
+				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
+			},
+		}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "empty-selector", Namespace: namespace}})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "empty-selector", Namespace: namespace}, updated)).To(Succeed())
+		Expect(updated.Status.ObservedPod).To(BeEmpty())
+		Expect(events.messages).To(ContainElement(ContainSubstring("InvalidSelector")))
+	})
+
 	It("publishes the least-squares velocity and TTE for the worst Pod", func() {
 		now := time.Now().Truncate(time.Second)
 		reconciler := &StorageCheckpointPolicyReconciler{
