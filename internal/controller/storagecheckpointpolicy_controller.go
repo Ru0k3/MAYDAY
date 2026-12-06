@@ -797,6 +797,11 @@ func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.Storag
 
 // policiesForPod maps a Pod change to the Policies that select it, so a new or
 // replaced Pod is picked up without waiting for the next poll.
+//
+// shortcut: this lists every Policy in the namespace and evaluates each
+// selector per Pod event — O(Policies) per event. A field indexer cannot
+// express "selector matches these labels", so the list stays until the
+// Policy count grows past lab scale (tens of Policies per namespace).
 func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
