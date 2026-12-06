@@ -67,6 +67,10 @@ type Kubelet struct {
 	client kubernetes.Interface
 }
 
+// summaryTimeout bounds one Summary API call: a hung kubelet must not
+// freeze a Policy's polling until the process restarts.
+const summaryTimeout = 5 * time.Second
+
 // NewKubelet returns a Provider backed by the Kubernetes API.
 func NewKubelet(client kubernetes.Interface) *Kubelet {
 	return &Kubelet{client: client}
@@ -74,6 +78,8 @@ func NewKubelet(client kubernetes.Interface) *Kubelet {
 
 // PodUsage fetches and parses one node's Summary API response.
 func (k *Kubelet) PodUsage(ctx context.Context, node string) (map[types.UID]PodUsage, error) {
+	ctx, cancel := context.WithTimeout(ctx, summaryTimeout)
+	defer cancel()
 	raw, err := k.client.CoreV1().RESTClient().Get().
 		Resource("nodes").Name(node).SubResource("proxy").Suffix("stats/summary").
 		DoRaw(ctx)
