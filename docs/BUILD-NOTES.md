@@ -337,6 +337,102 @@ ties by list order, so `observedPod` flipped every poll and emitted 19
 rerun had no churn and the same 3-Pod API rate as the 1-Pod run. Unit tests cover
 the tie and the case where a larger usage must still win.
 
+## Algorithm selection on recorded traces (step 10)
+
+- Five traces were recorded once on the k3d node and are checked in under
+  `test/traces/` with their notes: `steady`, `linear`, `noisy`, `burst`,
+  `falling`. Each is one Pod's `ephemeral-storage.usedBytes` from the kubelet
+  Summary API, sampled once a second; the replay subsamples at the controller's
+  10s poll. The traces were not edited after recording. `hack/record_trace.py`
+  and `hack/record-traces.sh` recreate them; recording starts only after the
+  initial fill is visible, so the 0-to-prefill transient is not scored.
+- The replay (`internal/predict/trace_test.go`) runs every algorithm through the
+  real `NextLevel` rule with the shipped warning budget: T_required 70s
+  (5+10+30+5+10+10) plus a 10s decision margin. A warning is timely when its lead
+  is at least 70s; a crossing with no timely warning is missed; a warning on a
+  trace that never crosses is false.
+- Cluster fact: this kubelet refreshes `ephemeral-storage.usedBytes` in steps of
+  roughly 75s while its measurement timestamp advances every second. The
+  controller therefore sees stale-looking steps, not a smooth line, and a fast
+  fill can cross the limit between refreshes. The traces are short on distinct
+  readings for that reason; it is the real input, not an artefact to smooth out.
+
+### Benchmark 1 - warning lead (seconds before the crossing)
+
+Without the burst check, so the five estimators are compared on their own:
+
+| Trace | A | B | C | D | E |
+|---|---|---|---|---|---|
+| linear (crossing 202s) | 102 | 102 | 92 | 102 | 82 |
+| noisy (crossing 188s) | 108 | 108 | 108 | 108 | 88 |
+| burst (crossing 353s) | 183 | 63 | 63 | 183 | 43 |
+
+With the last-interval burst check added, all five reach the same lead on every
+trace: 102s, 108s and 183s. Once a jump is in the last interval the check sets
+the velocity, so the averaging choice no longer changes the warning moment. That
+is the point of the check, and it is what the shipped estimator uses.
+
+### Benchmark 3 - false vs missed warnings
+
+Without the burst check:
+
+| Algorithm | Timely | Missed | False |
+|---|---|---|---|
+| A | 3/3 | 0 | 0 |
+| B | 2/3 | 1 | 0 |
+| C | 2/3 | 1 | 0 |
+| D | 3/3 | 0 | 0 |
+| E | 2/3 | 1 | 0 |
+
+With the burst check, every algorithm is 3/3 timely, 0 missed, 0 false. The
+misses are all the `burst` trace: B, C and E warn at 63s/63s/43s, below the 70s
+budget, because the 60s window dilutes the 200MiB single-job jump. A and D see
+the jump in the last interval and warn with a 183s lead. The check is therefore
+not optional for a windowed estimator; it is what turns C's miss into a timely
+warning. `steady` and `falling` produced no warning from any algorithm.
+
+### Prediction error
+
+Relative error of the TTE at the warning moment, and the median error over every
+pre-crossing poll, without the burst check:
+
+| Trace | A | B | C | D | E |
+|---|---|---|---|---|---|
+| linear warn / median | 90% / 90% | 41% / 21% | 38% / 36% | 75% / 69% | 38% / 34% |
+| noisy warn / median | 97% / 97% | 82% / 76% | 72% / 77% | 92% / 63% | 81% / 80% |
+| burst warn / median | 88% / 91% | 61% / 26% | 39% / 39% | 71% / 69% | 52% / 36% |
+
+C has the lowest warning-time error on all three crossings. B's median is lower
+on `linear` and `burst`, but its warning-time error is worse and it misses the
+burst without the check; D's median is flattered by the noisy trace. The
+warning-time error is the number that decides whether the 70s budget is met, so
+it carries the most weight.
+
+### Burst response, falling behaviour and cost
+
+The burst trace is the Section 14.3 exam: 400MiB prefill, one 200MiB job that
+lands between polls, a 60s idle, then a 5MiB/s fill to the limit. Without the
+check, B, C and E warn late (63s, 63s, 43s) and miss the budget; with the check,
+all five warn with a 183s lead. The check also keeps a one-off jump from being
+averaged away: A's last-interval slope is the reason it already meets the budget
+on its own. The `falling` trace produced no warning from any
+algorithm, so none of them invent a crossing from a negative slope.
+
+Computation cost per estimate (`go test -bench`, 200k iterations):
+A 215ns, B 292ns, C 297ns, D 263ns, E 778ns. E's pairwise median is 2.6x C for
+no gain on the warning-time error; C is within 2% of B's cost.
+
+### Winner
+
+C, least-squares over the newest six intervals, plus the last-interval burst
+check, is what `predict.Estimate` ships. Before the check it has the lowest
+warning-time error on every crossing; with the check it is 3/3 timely, 0 missed
+and 0 false. B is marginally cheaper and has a lower median on two traces, but
+its warning-time error is worse and it also misses the burst without the check.
+E costs 2.6x for no warning-time gain. A is kept as the baseline and B, D and E
+stay in `algorithms.go` for the replay harness; the harness and the five traces
+are checked in so the choice can be re-run.
+
 ## Status per build step
 
 | Step | State |
@@ -344,11 +440,12 @@ the tie and the case where a larger usage must still win.
 | 0. Tool check | done |
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
-| 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes; real trace scoring waits for algorithms B-E at step 10. |
+| 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes. Superseded at step 10: the shipped estimator is C (least-squares over six intervals) plus the burst check. |
 | 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
 | 8. Slow resume + retry budget | done: the example app ramps intake 10% -> 50% -> 100% in 5s steps; `Recovery` gates resume on verified + measured cleanup and returns to Normal after a 30s settle; the flood client ships full-jitter backoff, `Retry-After`, a ~10% retry budget and idempotency keys. Two 30-job flood runs passed with no second Critical and 0 restarts (section above). |
 | 9. Packaging + overhead | done: Helm chart at `charts/mayday` (CRD, Section 5.3 RBAC, one Deployment), `docs/INSTALL.md`, fresh-cluster install/uninstall verified. Benchmark 4: 1.6-1.7m CPU, 18-19Mi working set, ~41 API requests/min flat from 1 to 3 Pods on one node, against a 50m/64Mi request budget. |
+| 10. Algorithm selection | done: five estimators replayed over the five recorded traces at the 10s poll; C (least-squares over six intervals) plus the last-interval burst check ships as `predict.Estimate`. Benchmarks 1 and 3 reported above; traces and the replay harness are checked in. |
 

@@ -334,8 +334,9 @@ spec:
                 description: VelocityBytesPerSec is the measured growth velocity.
                 type: number
               windowSeconds:
-                description: WindowSeconds is the time from the oldest to the newest
-                  sample.
+                description: |-
+                  WindowSeconds is the time from the oldest to the newest sample used by
+                  the estimate.
                 type: number
             type: object
         required:

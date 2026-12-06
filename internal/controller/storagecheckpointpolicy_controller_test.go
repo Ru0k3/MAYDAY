@@ -209,7 +209,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
 	})
 
-	It("publishes Algorithm A velocity and TTE for the worst Pod", func() {
+	It("publishes the least-squares velocity and TTE for the worst Pod", func() {
 		now := time.Now().Truncate(time.Second)
 		reconciler := &StorageCheckpointPolicyReconciler{
 			Client:   k8sClient,

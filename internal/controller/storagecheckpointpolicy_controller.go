@@ -199,7 +199,7 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 	r.samples.prune(now.Add(-historyRetention))
 }
 
-// publishWorst writes the worst selected Pod and its Algorithm A estimate to
+// publishWorst writes the worst selected Pod and its least-squares estimate to
 // status, and only when something changed, so a status write cannot drive a
 // reconcile loop.
 func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {

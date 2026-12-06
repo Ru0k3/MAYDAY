@@ -558,9 +558,9 @@ The project aims to improve application resilience and reduce avoidable work los
 
 ## 16. Current Project Status
 
-**Current stage: packaging and overhead (build step 9).**
+**Current stage: algorithm selection (build step 10).**
 
-The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus an Algorithm A estimate (growth velocity, time to threshold, quality) to the Policy status. The status also carries the workflow phase (`Normal`, `Notice`, `Warning`, `Critical`, `Recovery`), derived from the warning rule with hysteresis; events fire only on phase changes. On a transition to Warning or worse the controller calls the application's pause endpoint, and it resumes the app when the phase returns to Normal.
+The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus a least-squares estimate over a six-interval window, with a last-interval burst check, to the Policy status (growth velocity, time to threshold, quality, sample count, measurement time and window). The status also carries the workflow phase (`Normal`, `Notice`, `Warning`, `Critical`, `Recovery`), derived from the warning rule with hysteresis; events fire only on phase changes. On a transition to Warning or worse the controller calls the application's pause endpoint, and it resumes the app when the phase returns to Normal.
 
 Checkpointing and cleanup are wired: the app uploads its checkpoint directly to the S3-compatible backend and the controller verifies it up to the `restore` level. For a verified generation the app offers a cleanup manifest, the controller sends only approved, unchanged, local candidates back under a stable lease, and the app tombstones, revalidates and deletes them. The Policy status carries the four-number reclamation report, with the Summary API drop as the measured headline. `examples/pillow-app` implements the contract, the readiness split and the safe executor.
 
@@ -568,7 +568,7 @@ Resume is a ramp, not a switch: after a measured cleanup the controller enters `
 
 Packaging is now the primary install: `charts/mayday` ships the CRD, the Section 5.3 RBAC and a single-replica controller Deployment, and `docs/INSTALL.md` carries the full install contract. Benchmark 4 measured 1.6-1.7m CPU and an 18-19Mi working set with about 41 API requests/min whether one or three Pods were protected on a node, well inside the 50m/64Mi request budget.
 
-The next step is scoring Algorithms B-E on recorded traces (Section 6.2, build step 10); Benchmarks 1 and 3 report warning lead time and false/missed warnings. The full build order lives in the build guide the project follows; the five-step summary is in [Development Roadmap](#13-development-roadmap).
+Algorithm selection is now evidence-based: five usage traces under `test/traces/` are replayed through all five Section 6.2 estimators at the controller's 10s poll, and the least-squares slope over a six-interval window plus a last-interval burst check ships as the estimator. Benchmarks 1 and 3 (warning lead, and false vs missed warnings) are reported in `docs/BUILD-NOTES.md`, along with the cluster's coarse kubelet refresh. The build order in the guide is complete through step 10; the design questions kept open on purpose are the ones the guide lists for later work.
 
 ---
 

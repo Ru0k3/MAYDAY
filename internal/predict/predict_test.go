@@ -139,14 +139,14 @@ func TestEstimate(t *testing.T) {
 	}
 }
 
-// TestReplaySyntheticFill is the start of the trace harness: a short synthetic
-// fill replayed sample by sample. Real recorded traces and algorithm scoring
-// wait until there is more than one algorithm to compare (build step 10).
+// TestReplaySyntheticFill replays a synthetic fill sample by sample. The flat
+// tail is long enough to empty the six-interval window, so the shipped
+// estimator must report no TTE once the growth has left the window.
 func TestReplaySyntheticFill(t *testing.T) {
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	step := 10 * time.Second
 	threshold := int64(1 << 30)
-	usage := []int64{0, 100 << 20, 200 << 20, 300 << 20, 300 << 20}
+	usage := []int64{0, 100 << 20, 200 << 20, 300 << 20, 300 << 20, 300 << 20, 300 << 20, 300 << 20, 300 << 20, 300 << 20}
 
 	previousTTE := math.Inf(1)
 	for i := 1; i < len(usage); i++ {
@@ -160,7 +160,7 @@ func TestReplaySyntheticFill(t *testing.T) {
 		if est.Quality != QualityOK {
 			t.Fatalf("sample %d: quality = %q, want %q", i, est.Quality, QualityOK)
 		}
-		if i < len(usage)-1 {
+		if i <= 3 {
 			if est.TimeToThresholdSeconds == nil {
 				t.Fatalf("sample %d: filling trace must have a TTE", i)
 			}
@@ -168,10 +168,9 @@ func TestReplaySyntheticFill(t *testing.T) {
 				t.Errorf("sample %d: TTE %v did not fall from %v", i, *est.TimeToThresholdSeconds, previousTTE)
 			}
 			previousTTE = *est.TimeToThresholdSeconds
-			continue
 		}
-		if est.TimeToThresholdSeconds != nil {
-			t.Errorf("flat sample must have no TTE, got %v", *est.TimeToThresholdSeconds)
+		if i == len(usage)-1 && est.TimeToThresholdSeconds != nil {
+			t.Errorf("flat tail must have no TTE, got %v", *est.TimeToThresholdSeconds)
 		}
 	}
 }

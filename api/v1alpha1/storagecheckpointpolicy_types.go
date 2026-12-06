@@ -110,7 +110,8 @@ type StorageCheckpointPolicyStatus struct {
 	// +optional
 	MeasurementTime *metav1.Time `json:"measurementTime,omitempty"`
 
-	// WindowSeconds is the time from the oldest to the newest sample.
+	// WindowSeconds is the time from the oldest to the newest sample used by
+	// the estimate.
 	// +optional
 	WindowSeconds float64 `json:"windowSeconds,omitempty"`
 
