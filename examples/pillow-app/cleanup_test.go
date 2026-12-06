@@ -39,17 +39,17 @@ func newCleanupApp(t *testing.T, files map[string]string) (*app, int64) {
 	}
 	a := &app{
 		dir:         dir,
-		podUID:      "pod-uid",
+		podUID:      testPodUID,
 		grace:       time.Millisecond,
-		checkpoints: map[int64]appclient.CheckpointStatus{1: {State: "done", WorkloadID: "pod-uid"}},
+		checkpoints: map[int64]appclient.CheckpointStatus{1: {State: stateDone, WorkloadID: testPodUID}},
 		entries:     map[int64][]tarEntry{1: entries},
 	}
 	return a, 1
 }
 
 func TestCandidatesApproveOnlyUnchangedCheckpointedFiles(t *testing.T) {
-	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa", "b.jpg": "bbbb"})
-	if err := os.WriteFile(filepath.Join(a.dir, "b.jpg"), []byte("changed!"), 0o644); err != nil {
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent, testImageNameB: "bbbb"})
+	if err := os.WriteFile(filepath.Join(a.dir, testImageNameB), []byte("changed!"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -61,30 +61,30 @@ func TestCandidatesApproveOnlyUnchangedCheckpointedFiles(t *testing.T) {
 	for _, c := range manifest.Candidates {
 		got[c.Path] = c
 	}
-	if c := got["a.jpg"]; !c.Approved || c.DependencyStatus != "persisted" {
+	if c := got[testImageName]; !c.Approved || c.DependencyStatus != "persisted" {
 		t.Fatalf("a.jpg = %+v, want approved and persisted", c)
 	}
-	if c := got["b.jpg"]; c.Approved || c.DependencyStatus != "changed" {
+	if c := got[testImageNameB]; c.Approved || c.DependencyStatus != "changed" {
 		t.Fatalf("b.jpg = %+v, want not approved and changed", c)
 	}
 }
 
 func TestCandidatesRefuseUnknownGeneration(t *testing.T) {
-	a, _ := newCleanupApp(t, map[string]string{"a.jpg": "aaaa"})
+	a, _ := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	if _, err := a.candidates(2); err == nil {
 		t.Fatal("generation 2 has no verified checkpoint and must be refused")
 	}
 }
 
 func TestCleanupDeletesApprovedAndReportsFourNumbers(t *testing.T) {
-	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa", "b.jpg": "bbbb"})
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent, testImageNameB: "bbbb"})
 	manifest, err := a.candidates(gen)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	result, err := a.runCleanup(appclient.CleanupRequest{
-		Lease:      appclient.CleanupLease{ID: "lease-1", ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
+		Lease:      appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
 		Candidates: manifest.Candidates,
 	})
 	if err != nil {
@@ -94,7 +94,7 @@ func TestCleanupDeletesApprovedAndReportsFourNumbers(t *testing.T) {
 	if result.CandidateBytes != 8 || result.UnlinkedBytes != 8 || result.ReclaimedBytes != 8 || result.HeldOpenBytes != 0 {
 		t.Fatalf("report = %+v", result)
 	}
-	for _, name := range []string{"a.jpg", "b.jpg"} {
+	for _, name := range []string{testImageName, testImageNameB} {
 		if _, err := os.Stat(filepath.Join(a.dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s still exists", name)
 		}
@@ -111,9 +111,9 @@ func TestCleanupDeletesApprovedAndReportsFourNumbers(t *testing.T) {
 // call after a timeout must see the first call's result, not zeros for files
 // that are already gone.
 func TestCleanupReplaysCompletedLease(t *testing.T) {
-	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa"})
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest, _ := a.candidates(gen)
-	lease := appclient.CleanupLease{ID: "lease-1", ExpiresAt: time.Now().Add(time.Minute), Generation: gen}
+	lease := appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(time.Minute), Generation: gen}
 
 	first, err := a.runCleanup(appclient.CleanupRequest{Lease: lease, Candidates: manifest.Candidates})
 	if err != nil {
@@ -130,22 +130,22 @@ func TestCleanupReplaysCompletedLease(t *testing.T) {
 }
 
 func TestCleanupRefusesExpiredLease(t *testing.T) {
-	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa"})
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest, _ := a.candidates(gen)
 	_, err := a.runCleanup(appclient.CleanupRequest{
-		Lease:      appclient.CleanupLease{ID: "lease-1", ExpiresAt: time.Now().Add(-time.Second), Generation: gen},
+		Lease:      appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(-time.Second), Generation: gen},
 		Candidates: manifest.Candidates,
 	})
 	if err == nil {
 		t.Fatal("an expired lease must abort cleanup")
 	}
-	if _, statErr := os.Stat(filepath.Join(a.dir, "a.jpg")); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(a.dir, testImageName)); statErr != nil {
 		t.Fatal("expired lease must not delete anything")
 	}
 }
 
 func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
-	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa", "keep.jpg": "kkkk"})
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent, "keep.jpg": "kkkk"})
 	manifest, _ := a.candidates(gen)
 	for i := range manifest.Candidates {
 		if manifest.Candidates[i].Path == "keep.jpg" {
@@ -161,7 +161,7 @@ func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
 	}
 
 	if _, err := a.runCleanup(appclient.CleanupRequest{
-		Lease:      appclient.CleanupLease{ID: "lease-1", ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
+		Lease:      appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
 		Candidates: manifest.Candidates,
 	}); err != nil {
 		t.Fatal(err)
@@ -171,5 +171,40 @@ func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(a.dir), "outside.jpg")); err != nil {
 		t.Fatal("path traversal removed a file outside the root")
+	}
+}
+
+func TestCleanupEnforcesCleanupRoots(t *testing.T) {
+	// Roots that contain the app dir: the candidate is deleted.
+	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
+	manifest, _ := a.candidates(gen)
+	result, err := a.runCleanup(appclient.CleanupRequest{
+		Lease:      appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
+		Candidates: manifest.Candidates,
+		Roots:      []string{a.dir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ReclaimedBytes != 4 {
+		t.Fatalf("reclaimed = %d, want 4", result.ReclaimedBytes)
+	}
+
+	// Roots that do not contain the app dir: the candidate is skipped.
+	b, gen2 := newCleanupApp(t, map[string]string{testImageName: testFileContent})
+	manifest2, _ := b.candidates(gen2)
+	result, err = b.runCleanup(appclient.CleanupRequest{
+		Lease:      appclient.CleanupLease{ID: "lease-2", ExpiresAt: time.Now().Add(time.Minute), Generation: gen2},
+		Candidates: manifest2.Candidates,
+		Roots:      []string{filepath.Join(b.dir, "other")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ReclaimedBytes != 0 {
+		t.Fatalf("reclaimed = %d, want 0: outside the roots", result.ReclaimedBytes)
+	}
+	if _, err := os.Stat(filepath.Join(b.dir, testImageName)); err != nil {
+		t.Fatal("file outside the roots was removed")
 	}
 }

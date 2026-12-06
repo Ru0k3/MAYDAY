@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -60,11 +61,11 @@ func s3ConfigFromEnv() s3Config {
 func (a *app) checkpoint(w http.ResponseWriter, r *http.Request) {
 	var req appclient.CheckpointRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{errorKey: err.Error()})
 		return
 	}
 	if req.Generation <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "generation must be positive"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{errorKey: "generation must be positive"})
 		return
 	}
 
@@ -199,21 +200,21 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 
 	// The manifest is the single object the controller verifies.
 	status := a.checkpointStatus(gen)
-	status.State = "done"
+	status.State = stateDone
 	body, err := json.Marshal(status)
 	if err != nil {
 		fail(err)
 		return
 	}
-	_, err = client.PutObject(ctx, bucket, manifestKey, strings.NewReader(string(body)), int64(len(body)), minio.PutObjectOptions{
-		ContentType: "application/json",
-	})
+	_, err = client.PutObject(ctx, bucket, manifestKey,
+		strings.NewReader(string(body)), int64(len(body)),
+		minio.PutObjectOptions{ContentType: "application/json"})
 	if err != nil {
 		fail(fmt.Errorf("upload manifest %s: %w", manifestKey, err))
 		return
 	}
 
-	a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) { s.State = "done" })
+	a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) { s.State = stateDone })
 	a.setEntries(gen, entries)
 	log.Printf("checkpoint %d done: %s (%d bytes, %s)", gen, objectKey, size, checksum)
 }
@@ -236,12 +237,17 @@ func inode(info fs.FileInfo) uint64 {
 // readBack re-hashes the stored tar and walks its entries, comparing them with
 // the files the checkpoint was built from. It is a restore dry-run, not a real
 // restore.
-func (a *app) readBack(ctx context.Context, client *minio.Client, bucket, key, checksum string, entries []tarEntry) (bool, bool) {
+func (a *app) readBack(ctx context.Context, client *minio.Client, bucket, key, checksum string,
+	entries []tarEntry) (bool, bool) {
 	obj, err := client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return false, false
 	}
-	defer obj.Close()
+	defer func() {
+		if err := obj.Close(); err != nil {
+			log.Printf("checkpoint read-back: close object %s: %v", key, err)
+		}
+	}()
 
 	hash := sha256.New()
 	tee := io.TeeReader(obj, hash)
@@ -300,7 +306,9 @@ func listFiles(dir string) ([]tarEntry, int64, error) {
 		if err != nil {
 			return err
 		}
-		entries = append(entries, tarEntry{name: filepath.ToSlash(rel), size: info.Size(), modTime: info.ModTime(), inode: inode(info)})
+		entries = append(entries, tarEntry{
+			name: filepath.ToSlash(rel), size: info.Size(), modTime: info.ModTime(), inode: inode(info),
+		})
 		total += 512 + (info.Size()+511)/512*512
 		return nil
 	})
@@ -318,24 +326,22 @@ func writeTar(w io.Writer, dir string, entries []tarEntry) error {
 		}
 		info, err := f.Stat()
 		if err != nil {
-			f.Close()
-			return err
+			return errors.Join(err, f.Close())
 		}
 		hdr, err := tar.FileInfoHeader(info, "")
 		if err != nil {
-			f.Close()
-			return err
+			return errors.Join(err, f.Close())
 		}
 		hdr.Name = e.name
 		if err := tw.WriteHeader(hdr); err != nil {
-			f.Close()
-			return err
+			return errors.Join(err, f.Close())
 		}
 		if _, err := io.Copy(tw, f); err != nil {
-			f.Close()
+			return errors.Join(err, f.Close())
+		}
+		if err := f.Close(); err != nil {
 			return err
 		}
-		f.Close()
 	}
 	return tw.Close()
 }

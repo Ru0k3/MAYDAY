@@ -49,7 +49,7 @@ func (a *app) currentLimit() int {
 
 func admits(a *app, n int) bool {
 	got := 0
-	for i := 0; i < n; i++ {
+	for range n {
 		if a.admit() {
 			got++
 		}
@@ -94,7 +94,7 @@ func TestPauseCancelsRamp(t *testing.T) {
 func newIntakeApp(t *testing.T) (*app, *httptest.Server) {
 	t.Helper()
 	a := &app{
-		basePath:    "/mayday",
+		basePath:    testBasePath,
 		dir:         t.TempDir(),
 		size:        1 << 10,
 		block:       make([]byte, 1<<10),
@@ -123,11 +123,11 @@ func upload(t *testing.T, url, key string) *http.Response {
 
 func TestUploadShedsWhilePaused(t *testing.T) {
 	a, srv := newIntakeApp(t)
-	resp := post(t, srv.URL+"/mayday/pause", "inc-1")
-	resp.Body.Close()
+	resp := post(t, srv.URL+"/mayday/pause")
+	closeBody(t, resp)
 
 	resp = upload(t, srv.URL, "job-1")
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("upload while paused = %d, want 503", resp.StatusCode)
 	}
@@ -143,7 +143,7 @@ func TestUploadReplaysIdempotencyKey(t *testing.T) {
 	a, srv := newIntakeApp(t)
 
 	resp := upload(t, srv.URL, "job-7")
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("upload = %d, want 200", resp.StatusCode)
 	}
@@ -152,7 +152,7 @@ func TestUploadReplaysIdempotencyKey(t *testing.T) {
 	}
 
 	resp = upload(t, srv.URL, "job-7")
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("replayed upload = %d, want 200", resp.StatusCode)
 	}

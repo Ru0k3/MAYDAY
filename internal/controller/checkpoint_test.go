@@ -56,7 +56,7 @@ func (a *checkpointApp) Cleanup(_ context.Context, _ appclient.Endpoint, req app
 
 func verifiedStatus(workloadID string) appclient.CheckpointStatus {
 	return appclient.CheckpointStatus{
-		State:       "done",
+		State:       stateDone,
 		WorkloadID:  workloadID,
 		ObjectKey:   "checkpoints/1.tar",
 		ManifestKey: "checkpoints/1.json",
@@ -77,20 +77,20 @@ func checkpointFixture() (*storagev1alpha1.StorageCheckpointPolicy, corev1.Pod, 
 	policy := &storagev1alpha1.StorageCheckpointPolicy{
 		ObjectMeta: metav1.ObjectMeta{UID: types.UID("policy-uid")},
 		Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: "/mayday"},
+			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: testBasePath},
 			Storage:     storagev1alpha1.StorageRef{Bucket: "bucket", Endpoint: "http://rgw:7480"},
 		},
 	}
 	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "app", UID: types.UID("pod-uid")},
-		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+		ObjectMeta: metav1.ObjectMeta{Name: testAppName, UID: types.UID(testPodUID)},
+		Status:     corev1.PodStatus{PodIP: testPodIP},
 	}
 	return policy, pod, &storagev1alpha1.StorageCheckpointPolicyStatus{}
 }
 
 func TestManageCheckpointVerifies(t *testing.T) {
 	policy, pod, status := checkpointFixture()
-	app := &checkpointApp{status: verifiedStatus("pod-uid")}
+	app := &checkpointApp{status: verifiedStatus(testPodUID)}
 	r := &StorageCheckpointPolicyReconciler{App: app}
 
 	changed := false
@@ -99,7 +99,7 @@ func TestManageCheckpointVerifies(t *testing.T) {
 	if !changed {
 		t.Fatal("status was not marked changed")
 	}
-	if status.CheckpointState != "verified" || status.LastCheckpointGeneration != 1 || status.CheckpointLevel != "restore" {
+	if status.CheckpointState != stateVerified || status.LastCheckpointGeneration != 1 || status.CheckpointLevel != "restore" {
 		t.Fatalf("status = %+v, want verified generation 1 at restore", status)
 	}
 	if app.calls != 1 {
@@ -123,7 +123,7 @@ func TestManageCheckpointRejectsWrongWorkload(t *testing.T) {
 	changed := false
 	r.manageCheckpoint(context.Background(), policy, status, pod, predict.LevelCritical, &changed)
 
-	if status.CheckpointState != "failed" || !strings.Contains(status.CheckpointError, "workload") {
+	if status.CheckpointState != stateFailed || !strings.Contains(status.CheckpointError, "workload") {
 		t.Fatalf("status = %+v, want a workload rejection", status)
 	}
 	if status.LastCheckpointGeneration != 0 {
@@ -136,7 +136,7 @@ func TestManageCheckpointCapsAttempts(t *testing.T) {
 	app := &checkpointApp{err: errors.New("s3 unreachable")}
 	r := &StorageCheckpointPolicyReconciler{App: app}
 
-	for i := 0; i < maxCheckpointAttempts+2; i++ {
+	for range maxCheckpointAttempts + 2 {
 		changed := false
 		r.manageCheckpoint(context.Background(), policy, status, pod, predict.LevelCritical, &changed)
 	}
@@ -150,7 +150,7 @@ func TestManageCheckpointCapsAttempts(t *testing.T) {
 
 func TestManageCheckpointOnlyWhenActing(t *testing.T) {
 	policy, pod, status := checkpointFixture()
-	app := &checkpointApp{status: verifiedStatus("pod-uid")}
+	app := &checkpointApp{status: verifiedStatus(testPodUID)}
 	r := &StorageCheckpointPolicyReconciler{App: app}
 
 	for _, level := range []predict.Level{predict.LevelNormal, predict.LevelNotice, predict.LevelRecovery} {

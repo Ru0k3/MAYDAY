@@ -21,8 +21,6 @@ import (
 	"time"
 )
 
-func seconds(v float64) *float64 { return &v }
-
 func TestRequiredTotal(t *testing.T) {
 	r := Required{
 		Pause:      1 * time.Second,
@@ -34,6 +32,35 @@ func TestRequiredTotal(t *testing.T) {
 	}
 	if got, want := r.Total(), 21*time.Second; got != want {
 		t.Errorf("Total = %s, want %s", got, want)
+	}
+}
+
+// TestUploadDurationFromMeasuredThroughput pins the Benchmark 2 measurement
+// (docs/BUILD-NOTES.md): about 8.9 ms per MiB, so a 1 GiB checkpoint takes
+// about 9.1s, close to the measured 9.16s.
+func TestUploadDurationFromMeasuredThroughput(t *testing.T) {
+	for _, tt := range []struct {
+		size int64
+		want time.Duration
+	}{
+		{0, 0},
+		{-1, 0},
+		{1 << 20, 8900 * time.Microsecond},  // 8.9 ms per MiB
+		{100 << 20, 890 * time.Millisecond}, // measured 1.04s for the full pipeline
+		{1 << 30, 9113*time.Millisecond + 600*time.Microsecond}, // measured 9.16s
+	} {
+		if got := UploadDuration(tt.size); got != tt.want {
+			t.Errorf("UploadDuration(%d) = %s, want %s", tt.size, got, tt.want)
+		}
+	}
+
+	cfg := WarningConfig{Required: Required{Pause: 5 * time.Second, Checkpoint: 10 * time.Second, Verify: 5 * time.Second, Cleanup: 10 * time.Second, Buffer: 10 * time.Second}, DecisionMargin: 10 * time.Second}
+	sized := cfg.ForSize(1 << 30)
+	if got := sized.Required.Upload; got != UploadDuration(1<<30) {
+		t.Errorf("ForSize upload = %s, want %s", got, UploadDuration(1<<30))
+	}
+	if cfg.Required.Upload != 0 {
+		t.Errorf("ForSize must not mutate the original config: upload = %s", cfg.Required.Upload)
 	}
 }
 
@@ -49,24 +76,24 @@ func TestNextLevel(t *testing.T) {
 		risk    Risk
 		want    Level
 	}{
-		{"normal with plenty of time", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(200)}, LevelNormal},
-		{"normal enters notice", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(100)}, LevelNotice},
-		{"normal enters warning", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(70)}, LevelWarning},
-		{"normal enters critical", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(60)}, LevelCritical},
+		{"normal with plenty of time", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(200.0)}, LevelNormal},
+		{"normal enters notice", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(100.0)}, LevelNotice},
+		{"normal enters warning", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(70.0)}, LevelWarning},
+		{"normal enters critical", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(60.0)}, LevelCritical},
 		{"crossed threshold is critical", LevelNormal, Risk{UsageBytes: 1000, ThresholdBytes: 1000}, LevelCritical},
 		{"unknown TTE holds normal", LevelNormal, Risk{UsageBytes: 100, ThresholdBytes: 1000}, LevelNormal},
 		{"unknown TTE holds warning", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000}, LevelWarning},
 		{"unknown TTE with a good estimate is safe", LevelCritical, Risk{UsageBytes: 100, ThresholdBytes: 1000, Quality: QualityOK}, LevelNormal},
 		{"stale estimate holds warning", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, Quality: QualityStale}, LevelWarning},
-		{"warning holds inside hysteresis", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(100)}, LevelWarning},
-		{"warning drops to notice", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(106)}, LevelNotice},
-		{"critical holds inside hysteresis", LevelCritical, Risk{UsageBytes: 900, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(80)}, LevelCritical},
-		{"critical holds while usage is high", LevelCritical, Risk{UsageBytes: 990, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(200)}, LevelCritical},
-		{"critical drops once usage and TTE recover", LevelCritical, Risk{UsageBytes: 900, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(91)}, LevelNotice},
-		{"notice holds inside hysteresis", LevelNotice, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(200)}, LevelNotice},
-		{"notice returns to normal", LevelNotice, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(211)}, LevelNormal},
-		{"recovery waits for explicit completion", LevelRecovery, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(200)}, LevelRecovery},
-		{"recovery ignores a notice", LevelRecovery, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: seconds(100)}, LevelRecovery},
+		{"warning holds inside hysteresis", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(100.0)}, LevelWarning},
+		{"warning drops to notice", LevelWarning, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(106.0)}, LevelNotice},
+		{"critical holds inside hysteresis", LevelCritical, Risk{UsageBytes: 900, ThresholdBytes: 1000, TimeToThresholdSeconds: new(80.0)}, LevelCritical},
+		{"critical holds while usage is high", LevelCritical, Risk{UsageBytes: 990, ThresholdBytes: 1000, TimeToThresholdSeconds: new(200.0)}, LevelCritical},
+		{"critical drops once usage and TTE recover", LevelCritical, Risk{UsageBytes: 900, ThresholdBytes: 1000, TimeToThresholdSeconds: new(91.0)}, LevelNotice},
+		{"notice holds inside hysteresis", LevelNotice, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(200.0)}, LevelNotice},
+		{"notice returns to normal", LevelNotice, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(211.0)}, LevelNormal},
+		{"recovery waits for explicit completion", LevelRecovery, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(200.0)}, LevelRecovery},
+		{"recovery ignores a notice", LevelRecovery, Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: new(100.0)}, LevelRecovery},
 		{"recovery escalates on a real risk", LevelRecovery, Risk{UsageBytes: 1000, ThresholdBytes: 1000}, LevelCritical},
 	}
 
@@ -103,7 +130,7 @@ func TestNextLevelNoFlap(t *testing.T) {
 				next := NextLevel(current, Risk{
 					UsageBytes:             100,
 					ThresholdBytes:         1000,
-					TimeToThresholdSeconds: seconds(tte),
+					TimeToThresholdSeconds: new(tte),
 				}, cfg)
 				if next != current {
 					transitions++

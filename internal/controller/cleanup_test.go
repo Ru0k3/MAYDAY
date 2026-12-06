@@ -57,7 +57,7 @@ func (a *cleanupApp) Cleanup(_ context.Context, _ appclient.Endpoint, req appcli
 
 func cleanupFixture() (*storagev1alpha1.StorageCheckpointPolicy, corev1.Pod, *storagev1alpha1.StorageCheckpointPolicyStatus) {
 	policy, pod, status := checkpointFixture()
-	status.CheckpointState = "verified"
+	status.CheckpointState = stateVerified
 	status.LastCheckpointGeneration = 1
 	status.ObservedUsageBytes = 1000
 	return policy, pod, status
@@ -65,12 +65,13 @@ func cleanupFixture() (*storagev1alpha1.StorageCheckpointPolicy, corev1.Pod, *st
 
 func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	policy, pod, status := cleanupFixture()
+	policy.Spec.CleanupRoots = []string{"/tmp/processed", "/tmp/cache"}
 	app := &cleanupApp{
 		manifest: appclient.CleanupManifest{Generation: 1, Candidates: []appclient.CleanupCandidate{
-			{CleanupID: "a", WorkloadID: "pod-uid", Path: "keep.jpg", Generation: 1, Approved: true, SizeBytes: 100},
-			{CleanupID: "b", WorkloadID: "pod-uid", Path: "active.jpg", Generation: 1, Approved: false, SizeBytes: 200},
-			{CleanupID: "c", WorkloadID: "pod-uid", Path: "../escape.jpg", Generation: 1, Approved: true, SizeBytes: 300},
-			{CleanupID: "d", WorkloadID: "other-uid", Path: "other.jpg", Generation: 1, Approved: true, SizeBytes: 400},
+			{CleanupID: "a", WorkloadID: testPodUID, Path: "keep.jpg", Generation: 1, Approved: true, SizeBytes: 100},
+			{CleanupID: "b", WorkloadID: testPodUID, Path: "active.jpg", Generation: 1, Approved: false, SizeBytes: 200},
+			{CleanupID: "c", WorkloadID: testPodUID, Path: "../escape.jpg", Generation: 1, Approved: true, SizeBytes: 300},
+			{CleanupID: "d", WorkloadID: testOtherPodUID, Path: "other.jpg", Generation: 1, Approved: true, SizeBytes: 400},
 		}},
 		result: appclient.CleanupResult{CandidateBytes: 100, UnlinkedBytes: 100, ReclaimedBytes: 100},
 	}
@@ -85,10 +86,13 @@ func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	if len(sent.Candidates) != 1 || sent.Candidates[0].Path != "keep.jpg" {
 		t.Fatalf("sent candidates = %+v, want only keep.jpg", sent.Candidates)
 	}
+	if len(sent.Roots) != 2 || sent.Roots[0] != "/tmp/processed" || sent.Roots[1] != "/tmp/cache" {
+		t.Fatalf("sent roots = %v, want the Policy cleanupRoots", sent.Roots)
+	}
 	if sent.Lease.Generation != 1 || sent.Lease.ID == "" || sent.Lease.ExpiresAt.IsZero() {
 		t.Fatalf("lease must carry an id, an expiry and generation 1: %+v", sent.Lease)
 	}
-	if status.LastCleanupGeneration != 1 || status.CleanupState != "done" {
+	if status.LastCleanupGeneration != 1 || status.CleanupState != stateDone {
 		t.Fatalf("cleanup not recorded: gen=%d state=%q", status.LastCleanupGeneration, status.CleanupState)
 	}
 	report := status.LastCleanupReport
@@ -104,7 +108,7 @@ func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 // cleanup reachable on later reconciles, so the attempt cap and a retry both work.
 func TestManageCheckpointRetriesFailedCleanup(t *testing.T) {
 	policy, pod, status := cleanupFixture()
-	status.CleanupState = "failed"
+	status.CleanupState = stateFailed
 	status.CleanupAttempts = 1
 	app := &cleanupApp{
 		manifest: appclient.CleanupManifest{Generation: 1},
@@ -117,7 +121,7 @@ func TestManageCheckpointRetriesFailedCleanup(t *testing.T) {
 	if len(app.sent) != 1 {
 		t.Fatalf("cleanup calls = %d, want a retry", len(app.sent))
 	}
-	if status.CleanupState != "done" || status.LastCleanupGeneration != 1 {
+	if status.CleanupState != stateDone || status.LastCleanupGeneration != 1 {
 		t.Fatalf("retry not recorded: state=%q generation=%d", status.CleanupState, status.LastCleanupGeneration)
 	}
 	if status.CleanupUsageBeforeBytes != status.ObservedUsageBytes {
@@ -132,7 +136,7 @@ func TestManageCleanupRejectsStaleLease(t *testing.T) {
 	changed := false
 	r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
 
-	if status.CleanupState != "failed" || status.CleanupAttempts != 1 {
+	if status.CleanupState != stateFailed || status.CleanupAttempts != 1 {
 		t.Fatalf("stale report must fail the attempt: state=%q attempts=%d", status.CleanupState, status.CleanupAttempts)
 	}
 	if status.LastCleanupReport != nil {
@@ -155,14 +159,29 @@ func TestManageCleanupRejectsImpossibleNumbers(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{App: app}
 	changed := false
 	r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
-	if status.CleanupState != "failed" {
+	if status.CleanupState != stateFailed {
 		t.Fatalf("heldOpen > unlinked must fail: %q", status.CleanupState)
+	}
+
+	policy, pod, status = cleanupFixture()
+	app = &cleanupApp{
+		manifest: appclient.CleanupManifest{Generation: 1},
+		result:   appclient.CleanupResult{CandidateBytes: -1, UnlinkedBytes: 5, HeldOpenBytes: 0, ReclaimedBytes: 5},
+	}
+	r = &StorageCheckpointPolicyReconciler{App: app}
+	changed = false
+	r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
+	if status.CleanupState != stateFailed {
+		t.Fatalf("negative candidate bytes must fail: %q", status.CleanupState)
+	}
+	if status.LastCleanupReport != nil {
+		t.Fatal("an impossible report must not be recorded")
 	}
 }
 
 func TestManageCleanupStopsAfterCap(t *testing.T) {
 	policy, pod, status := cleanupFixture()
-	status.CleanupState = "failed"
+	status.CleanupState = stateFailed
 	status.CleanupAttempts = maxCheckpointAttempts
 	app := &cleanupApp{manifestErr: errors.New("backend down")}
 	r := &StorageCheckpointPolicyReconciler{App: app}
@@ -175,7 +194,7 @@ func TestManageCleanupStopsAfterCap(t *testing.T) {
 
 func TestVerifyReclamationUsesMeasuredDrop(t *testing.T) {
 	status := &storagev1alpha1.StorageCheckpointPolicyStatus{
-		CleanupState:            "done",
+		CleanupState:            stateDone,
 		CleanupUsageBeforeBytes: 1000,
 		ObservedUsageBytes:      400,
 		LastCleanupReport:       &storagev1alpha1.CleanupReport{ReclaimedBytes: 400},

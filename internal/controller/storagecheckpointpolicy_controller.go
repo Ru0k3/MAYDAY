@@ -63,24 +63,38 @@ const (
 	recoverySettle = 30 * time.Second
 )
 
-// shortcut: phase timings are placeholders until steps 5-7 measure pause,
-// checkpoint, upload, verify and cleanup. T_required still needs a sum now.
+// warningConfig is the warning budget. Upload is measured: Benchmark 2
+// (docs/BUILD-NOTES.md) puts checkpoint create+upload+read-back at about
+// 8.9 ms/MiB, so the controller sizes Upload per reconcile from the
+// threshold (WarningConfig.ForSize) instead of a fixed guess. Pause,
+// Checkpoint, Verify, Cleanup, Buffer and the decision margin are still
+// guesses — pause and cleanup wall-clock times were never measured, and
+// create/verify were not timed separately from the combined run.
 var warningConfig = predict.WarningConfig{
 	Required: predict.Required{
 		Pause:      5 * time.Second,
 		Checkpoint: 10 * time.Second,
-		Upload:     30 * time.Second,
-		Verify:     5 * time.Second,
-		Cleanup:    10 * time.Second,
-		Buffer:     10 * time.Second,
+		// Upload is set per reconcile by ForSize; zero here means unset.
+		Upload:  0,
+		Verify:  5 * time.Second,
+		Cleanup: 10 * time.Second,
+		Buffer:  10 * time.Second,
 	},
 	DecisionMargin: 10 * time.Second,
 }
 
+// State strings stored in Policy status. A typo here would invent a new
+// state, so they live in one place.
+const (
+	stateVerified = "verified"
+	stateFailed   = "failed"
+	stateDone     = "done"
+)
+
 // EventRecorder is the one method MAYDAY uses from the controller-runtime
 // recorder, so tests need a four-line stub instead of the full interface.
 type EventRecorder interface {
-	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
+	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...any)
 }
 
 // App is the Section 11 application contract. Nil disables pause/resume and
@@ -115,8 +129,8 @@ type StorageCheckpointPolicyReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile samples the Policy's Pods, publishes the worst one to status, and
-// acts on phase changes: pause, then a verified checkpoint at Critical. Deletion
-// is not wired yet.
+// acts on phase changes: pause, then a verified checkpoint at Critical, then
+// cleanup of the verified generation before any resume.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -144,6 +158,12 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 		r.event(policy, corev1.EventTypeWarning, "InvalidSelector", err.Error())
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
+	if selector.Empty() {
+		err := fmt.Errorf("selector is empty; it would match every Pod in the namespace")
+		log.Error(err, "Invalid Pod selector")
+		r.event(policy, corev1.EventTypeWarning, "InvalidSelector", err.Error())
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
 
 	// Watch-fed cache read, never an API list per tick.
 	pods := &corev1.PodList{}
@@ -151,17 +171,27 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 		return ctrl.Result{}, err
 	}
 
-	r.sample(ctx, policy, pods.Items, interval)
+	measurementFailed := r.sample(ctx, policy, pods.Items, interval)
+	// Prune here, not in sample: sample returns early when Usage is nil,
+	// and dead Pod series must not leak even on that path.
+	r.samples.prune(time.Now().Add(-historyRetention))
 	r.publishWorst(ctx, policy, pods.Items, interval)
 
-	return ctrl.Result{RequeueAfter: interval}, nil
+	// A dead node gets hammered at full poll rate otherwise; back off to
+	// three intervals so the warning events and the API load stay bounded.
+	requeue := interval
+	if measurementFailed {
+		requeue = 3 * interval
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // sample polls the Summary API once per node that has at least one Pod due,
-// then appends one sample per Pod. Node-level cost, not Pod-level.
-func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
+// then appends one sample per Pod. Node-level cost, not Pod-level. It
+// reports whether any node's read failed, so Reconcile can back off.
+func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) bool {
 	if r.Usage == nil {
-		return
+		return false
 	}
 	log := logf.FromContext(ctx)
 	now := time.Now()
@@ -177,11 +207,13 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 		dueByNode[pod.Spec.NodeName] = append(dueByNode[pod.Spec.NodeName], pod)
 	}
 
+	failed := false
 	for node, nodePods := range dueByNode {
 		usage, err := r.Usage.PodUsage(ctx, node)
 		if err != nil {
 			log.Error(err, "Could not read kubelet Summary API", "node", node)
 			r.event(policy, corev1.EventTypeWarning, "MeasurementFailed", fmt.Sprintf("node %s: %v", node, err))
+			failed = true
 			continue
 		}
 		for _, pod := range nodePods {
@@ -196,7 +228,7 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 		}
 	}
 
-	r.samples.prune(now.Add(-historyRetention))
+	return failed
 }
 
 // publishWorst writes the worst selected Pod and its least-squares estimate to
@@ -271,7 +303,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			ThresholdBytes:         threshold,
 			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
 			Quality:                estimate.Quality,
-		}, warningConfig)
+		}, warningConfig.ForSize(threshold))
 		nextLevel = holdIncompleteIntervention(oldLevel, nextLevel, status)
 		nextLevel, enteredRecovery := applyRecovery(oldLevel, nextLevel, status, now)
 		if enteredRecovery {
@@ -286,7 +318,6 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 				if beginNewGeneration(status, nextLevel) {
 					changed = true
 				}
-				r.act(ctx, policy, worst, oldLevel, nextLevel)
 				eventType := corev1.EventTypeNormal
 				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
 					eventType = corev1.EventTypeWarning
@@ -295,31 +326,14 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 					fmt.Sprintf("phase changed from %s to %s", oldLevel, nextLevel))
 			}
 		}
+		// Pause/resume runs every tick, not just on transitions: a failed
+		// call retries on the next poll until the app confirms.
+		r.act(ctx, policy, status, worst, nextLevel, &changed)
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
-		// keep looking healthy.
-		clear := status.ObservedPod != "" ||
-			status.ObservedUsageBytes != 0 ||
-			status.VelocityBytesPerSec != 0 ||
-			status.TimeToEvictionSeconds != nil ||
-			status.SampleCount != 0 ||
-			status.MeasurementTime != nil ||
-			status.WindowSeconds != 0 ||
-			status.Phase != string(predict.LevelNormal)
-		if clear {
-			status.ObservedPod = ""
-			status.ObservedUsageBytes = 0
-			status.VelocityBytesPerSec = 0
-			status.TimeToEvictionSeconds = nil
-			status.SampleCount = 0
-			status.MeasurementTime = nil
-			status.WindowSeconds = 0
-			status.Phase = string(predict.LevelNormal)
-			changed = true
-		}
-		if status.EstimateQuality != estimateInsufficient {
-			status.EstimateQuality = estimateInsufficient
+		// keep looking healthy, and the incident ends with the Pod.
+		if clearStaleStatus(status) {
 			changed = true
 		}
 	}
@@ -337,6 +351,67 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
 }
 
+// clearStaleStatus resets a Policy's status when no Pod is selected, so a
+// gone Pod cannot keep status and actions pointed at it, and a replacement
+// Pod starts a fresh incident instead of the old one's checkpoint, cleanup
+// or pause state. It reports whether anything changed.
+func clearStaleStatus(status *storagev1alpha1.StorageCheckpointPolicyStatus) bool {
+	changed := false
+	// The selected Pods are gone or have no sample: stale estimates must not
+	// keep looking healthy, and the incident ends with the Pod.
+	clear := status.ObservedPod != "" ||
+		status.ObservedUsageBytes != 0 ||
+		status.VelocityBytesPerSec != 0 ||
+		status.TimeToEvictionSeconds != nil ||
+		status.SampleCount != 0 ||
+		status.MeasurementTime != nil ||
+		status.WindowSeconds != 0 ||
+		status.Phase != string(predict.LevelNormal) ||
+		status.Paused || status.PausedPodUID != "" ||
+		status.RecoveryStartedAt != nil ||
+		status.CheckpointGeneration != 0 || status.CheckpointState != "" ||
+		status.CheckpointLevel != "" || status.CheckpointSizeBytes != 0 ||
+		status.CheckpointAttempts != 0 || status.CheckpointError != "" ||
+		status.LastCheckpointGeneration != 0 ||
+		status.CleanupState != "" || status.CleanupAttempts != 0 ||
+		status.CleanupError != "" || status.LastCleanupGeneration != 0 ||
+		status.CleanupUsageBeforeBytes != 0 || status.CleanupMeasured ||
+		status.LastCleanupReport != nil
+	if clear {
+		status.ObservedPod = ""
+		status.ObservedUsageBytes = 0
+		status.VelocityBytesPerSec = 0
+		status.TimeToEvictionSeconds = nil
+		status.SampleCount = 0
+		status.MeasurementTime = nil
+		status.WindowSeconds = 0
+		status.Phase = string(predict.LevelNormal)
+		status.Paused = false
+		status.PausedPodUID = ""
+		status.RecoveryStartedAt = nil
+		status.CheckpointGeneration = 0
+		status.CheckpointState = ""
+		status.CheckpointLevel = ""
+		status.CheckpointSizeBytes = 0
+		status.CheckpointAttempts = 0
+		status.CheckpointError = ""
+		status.LastCheckpointGeneration = 0
+		status.CleanupState = ""
+		status.CleanupAttempts = 0
+		status.CleanupError = ""
+		status.LastCleanupGeneration = 0
+		status.CleanupUsageBeforeBytes = 0
+		status.CleanupMeasured = false
+		status.LastCleanupReport = nil
+		changed = true
+	}
+	if status.EstimateQuality != estimateInsufficient {
+		status.EstimateQuality = estimateInsufficient
+		changed = true
+	}
+	return changed
+}
+
 // manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is at
 // Warning or worse. Pause runs first at the same transition, then the app
 // quiesces and checkpoints. Checkpoint bytes never pass through the controller:
@@ -350,7 +425,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	// A verified generation may still need its cleanup retried. Without this,
 	// cleanup would run only on the reconcile that verified the checkpoint and
 	// a transient failure could never reach the attempt cap.
-	if status.CheckpointState == "verified" && status.LastCheckpointGeneration >= status.CheckpointGeneration {
+	if status.CheckpointState == stateVerified && status.LastCheckpointGeneration >= status.CheckpointGeneration {
 		if gen := status.LastCheckpointGeneration; status.LastCleanupGeneration < gen {
 			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
 			status.CleanupMeasured = false
@@ -360,7 +435,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	}
 	// A failing backend gets a capped number of attempts, then stays paused
 	// with the failure visible in status (Section 15).
-	if status.CheckpointState == "failed" && status.CheckpointAttempts >= maxCheckpointAttempts {
+	if status.CheckpointState == stateFailed && status.CheckpointAttempts >= maxCheckpointAttempts {
 		return
 	}
 
@@ -386,7 +461,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 
 	setInt64(&status.CheckpointGeneration, gen, changed)
 	if err != nil {
-		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointState, stateFailed, changed)
 		setString(&status.CheckpointError, err.Error(), changed)
 		status.CheckpointAttempts++
 		*changed = true
@@ -397,7 +472,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 
 	level2, verifyErr := checkpoint.Verify(report, checkpoint.Expect{Generation: gen, WorkloadID: string(pod.UID)})
 	if verifyErr != nil {
-		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointState, stateFailed, changed)
 		setString(&status.CheckpointError, verifyErr.Error(), changed)
 		status.CheckpointAttempts++
 		*changed = true
@@ -412,7 +487,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	setString(&status.CheckpointError, "", changed)
 
 	if level2.AtLeast(checkpoint.LevelRestore) {
-		setString(&status.CheckpointState, "verified", changed)
+		setString(&status.CheckpointState, stateVerified, changed)
 		setInt64(&status.LastCheckpointGeneration, gen, changed)
 		status.CheckpointAttempts = 0
 		*changed = true
@@ -435,10 +510,10 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
-	if status.CheckpointState != "verified" || status.LastCheckpointGeneration < gen {
+	if status.CheckpointState != stateVerified || status.LastCheckpointGeneration < gen {
 		return
 	}
-	if status.CleanupState == "failed" && status.CleanupAttempts >= maxCheckpointAttempts {
+	if status.CleanupState == stateFailed && status.CleanupAttempts >= maxCheckpointAttempts {
 		return
 	}
 
@@ -491,6 +566,11 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		IncidentID: fmt.Sprintf("%s/cleanup/%d", policy.UID, gen),
 		Lease:      lease,
 		Candidates: approved,
+		// The roots ride along for the app to enforce: the controller only
+		// sees app-relative paths, while the roots are absolute and only
+		// the app knows its own directory. An app that ignores Roots is
+		// not bounded by the controller (docs/BUILD-NOTES.md, step 7).
+		Roots: policy.Spec.CleanupRoots,
 	})
 	if err != nil {
 		r.cleanupFailed(policy, status, gen, err)
@@ -503,7 +583,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		*changed = true
 		return
 	}
-	if result.UnlinkedBytes < 0 || result.HeldOpenBytes < 0 ||
+	if result.CandidateBytes < 0 || result.UnlinkedBytes < 0 || result.HeldOpenBytes < 0 ||
 		result.HeldOpenBytes > result.UnlinkedBytes || result.ReclaimedBytes < 0 {
 		r.cleanupFailed(policy, status, gen, fmt.Errorf("impossible reclamation report: %+v", result))
 		*changed = true
@@ -511,7 +591,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 	}
 
 	setInt64(&status.LastCleanupGeneration, gen, changed)
-	setString(&status.CleanupState, "done", changed)
+	setString(&status.CleanupState, stateDone, changed)
 	setString(&status.CleanupError, "", changed)
 	status.CleanupAttempts = 0
 	status.LastCleanupReport = &storagev1alpha1.CleanupReport{
@@ -527,7 +607,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 }
 
 func (r *StorageCheckpointPolicyReconciler) cleanupFailed(policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, gen int64, err error) {
-	status.CleanupState = "failed"
+	status.CleanupState = stateFailed
 	status.CleanupError = err.Error()
 	status.CleanupAttempts++
 	r.event(policy, corev1.EventTypeWarning, "CleanupFailed",
@@ -554,7 +634,7 @@ func setInt64(dst *int64, v int64, changed *bool) {
 // shortcut: the drop is attributed to the last cleanup while the same Pod is
 // observed; multi-Pod attribution waits for per-Pod cleanup state.
 func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, changed *bool) {
-	if status.CleanupState != "done" || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
+	if status.CleanupState != stateDone || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
 		return
 	}
 	after := status.ObservedUsageBytes
@@ -568,14 +648,22 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 	*changed = true
 }
 
-// act pauses or resumes the worst Pod on a phase change. Pause starts at
-// Warning; once paused it holds through Notice. Recovery resumes the app so its
-// own ramp can run, and a new risk pauses it again (Section 8.4).
+// act drives the app's pause state toward what the current level needs.
+// Pause starts at Warning; once paused it holds through Notice. Recovery
+// resumes the app so its own ramp can run, and a new risk pauses it again
+// (Section 8.4).
 //
-// shortcut: only the worst Pod is acted on, and a failed call is not retried
-// until the next transition. Multi-Pod action tracking arrives with the
-// checkpoint/cleanup work in steps 7-8.
-func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.Pod, from, to predict.Level) {
+// act runs on every reconcile, not just on phase transitions. status.Paused
+// and status.PausedPodUID are the durable record of the last confirmed
+// pause, scoped to the Pod that confirmed it, so a failed call is retried
+// on the next tick — the normal poll interval is the backoff — instead of
+// being forgotten until the next transition.
+//
+// shortcut: only the worst Pod is acted on, and only it is resumed. A
+// paused Pod that stops being the worst keeps its pause until it is the
+// worst Pod again; per-Pod action tracking needs per-Pod status, which v0.1
+// does not have.
+func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
@@ -585,29 +673,37 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 		BasePath: policy.Spec.AppEndpoint.BasePath,
 	}
 
-	wasPaused := from == predict.LevelWarning || from == predict.LevelCritical
-	paused := to == predict.LevelWarning || to == predict.LevelCritical ||
-		(wasPaused && to == predict.LevelNotice)
+	confirmed := status.Paused && status.PausedPodUID == string(pod.UID)
+	wantPaused := level == predict.LevelWarning || level == predict.LevelCritical ||
+		(confirmed && level == predict.LevelNotice)
+	if wantPaused == confirmed {
+		return
+	}
 
-	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, to, time.Now().UnixNano())
-	switch {
-	case paused && !wasPaused:
+	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, level, time.Now().UnixNano())
+	if wantPaused {
 		if err := r.App.Pause(ctx, ep, incidentID); err != nil {
 			r.event(policy, corev1.EventTypeWarning, "PauseFailed",
 				fmt.Sprintf("could not pause %s: %v", pod.Name, err))
 			return
 		}
+		status.Paused = true
+		status.PausedPodUID = string(pod.UID)
+		*changed = true
 		r.event(policy, corev1.EventTypeNormal, "Paused",
 			fmt.Sprintf("paused %s for incident %s", pod.Name, incidentID))
-	case !paused && wasPaused:
-		if err := r.App.Resume(ctx, ep, incidentID); err != nil {
-			r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
-				fmt.Sprintf("could not resume %s: %v", pod.Name, err))
-			return
-		}
-		r.event(policy, corev1.EventTypeNormal, "Resumed",
-			fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
+		return
 	}
+	if err := r.App.Resume(ctx, ep, incidentID); err != nil {
+		r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
+			fmt.Sprintf("could not resume %s: %v", pod.Name, err))
+		return
+	}
+	status.Paused = false
+	status.PausedPodUID = ""
+	*changed = true
+	r.event(policy, corev1.EventTypeNormal, "Resumed",
+		fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
 }
 
 // beginNewGeneration rotates the checkpoint generation when a new crisis
@@ -617,7 +713,7 @@ func beginNewGeneration(status *storagev1alpha1.StorageCheckpointPolicyStatus, l
 	if level != predict.LevelWarning && level != predict.LevelCritical {
 		return false
 	}
-	if status.CheckpointState != "verified" || status.CleanupState != "done" ||
+	if status.CheckpointState != stateVerified || status.CleanupState != stateDone ||
 		!status.CleanupMeasured || status.LastCleanupGeneration < status.CheckpointGeneration {
 		return false
 	}
@@ -644,7 +740,7 @@ func holdIncompleteIntervention(old, next predict.Level, status *storagev1alpha1
 	if status.CheckpointGeneration == 0 {
 		return next
 	}
-	complete := status.CheckpointState == "verified" &&
+	complete := status.CheckpointState == stateVerified &&
 		status.LastCleanupGeneration >= status.CheckpointGeneration &&
 		status.CleanupMeasured
 	if complete || phaseSeverity(next) >= phaseSeverity(old) {
@@ -673,7 +769,7 @@ func phaseSeverity(level predict.Level) int {
 func applyRecovery(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus, now time.Time) (predict.Level, bool) {
 	cleared := next == predict.LevelNormal || next == predict.LevelNotice
 	if (old == predict.LevelWarning || old == predict.LevelCritical) &&
-		status.CleanupState == "done" && status.CleanupMeasured &&
+		status.CleanupState == stateDone && status.CleanupMeasured &&
 		status.LastCleanupGeneration >= status.CheckpointGeneration && cleared {
 		return predict.LevelRecovery, true
 	}
@@ -729,16 +825,28 @@ func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod, maxAge t
 	return worst, worstUsed, found
 }
 
-// podEphemeralLimit sums container limits: a Pod's ephemeral-storage budget is
-// shared by all of its containers.
+// podEphemeralLimit is the Pod's effective ephemeral-storage budget: the
+// larger of the app containers' summed limits and the single largest init
+// container limit. Kubernetes runs init containers one at a time, so
+// summing them overstates the budget.
 func podEphemeralLimit(pod corev1.Pod) int64 {
-	var total int64
-	for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+	var appTotal, maxInit int64
+	for _, c := range pod.Spec.Containers {
 		if limit, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
-			total += limit.Value()
+			appTotal += limit.Value()
 		}
 	}
-	return total
+	for _, c := range pod.Spec.InitContainers {
+		if limit, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
+			if v := limit.Value(); v > maxInit {
+				maxInit = v
+			}
+		}
+	}
+	if maxInit > appTotal {
+		return maxInit
+	}
+	return appTotal
 }
 
 func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.StorageCheckpointPolicy, eventType, reason, message string) {
@@ -750,6 +858,11 @@ func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.Storag
 
 // policiesForPod maps a Pod change to the Policies that select it, so a new or
 // replaced Pod is picked up without waiting for the next poll.
+//
+// shortcut: this lists every Policy in the namespace and evaluates each
+// selector per Pod event — O(Policies) per event. A field indexer cannot
+// express "selector matches these labels", so the list stays until the
+// Policy count grows past lab scale (tens of Policies per namespace).
 func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -763,7 +876,9 @@ func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, 
 	for i := range policies.Items {
 		policy := &policies.Items[i]
 		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
-		if err != nil || !selector.Matches(labels.Set(pod.Labels)) {
+		// An empty selector matches every Pod; Reconcile rejects it, so do
+		// not enqueue it on every Pod event either.
+		if err != nil || selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
 			continue
 		}
 		requests = append(requests, reconcile.Request{

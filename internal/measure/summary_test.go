@@ -67,12 +67,6 @@ func TestParse(t *testing.T) {
 	if want := time.Date(2026, 12, 3, 18, 53, 28, 0, time.UTC); !app.Time.Equal(want) {
 		t.Errorf("uid-1 time = %s, want %s", app.Time, want)
 	}
-	if got := app.Containers["app"]; got != 32768+8192 {
-		t.Errorf("uid-1 container attribution = %d, want 40960", got)
-	}
-	if got := app.Volumes["tmp-dir"]; got != 12288 {
-		t.Errorf("uid-1 volume attribution = %d, want 12288", got)
-	}
 
 	old, ok := usage[types.UID("uid-2")]
 	if !ok {

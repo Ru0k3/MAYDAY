@@ -33,29 +33,36 @@ import (
 
 const maydayDir = ".mayday"
 
+// JSON error key and the checkpoint stateDone state, shared so a typo cannot
+// invent a new key or state.
+const (
+	errorKey  = "error"
+	stateDone = "done"
+)
+
 // cleanupCandidates is GET /mayday/cleanupcandidates?generation=N: the
 // application names the files tied to a verified checkpoint, and only names
 // files it is willing to lose.
 func (a *app) cleanupCandidates(w http.ResponseWriter, r *http.Request) {
 	gen, err := strconv.ParseInt(r.URL.Query().Get("generation"), 10, 64)
 	if err != nil || gen <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "generation must be positive"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{errorKey: "generation must be positive"})
 		return
 	}
 	manifest, err := a.candidates(gen)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusConflict, map[string]any{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, manifest)
 }
 
-func (a *app) candidates(gen int64) (appclient.CleanupManifest, error) {
+func (a *app) candidates(gen int64) (manifest appclient.CleanupManifest, err error) {
 	a.checkMu.Lock()
 	status, ok := a.checkpoints[gen]
 	entries := append([]tarEntry(nil), a.entries[gen]...)
 	a.checkMu.Unlock()
-	if !ok || status.State != "done" {
+	if !ok || status.State != stateDone {
 		return appclient.CleanupManifest{}, fmt.Errorf("generation %d has no verified checkpoint", gen)
 	}
 
@@ -63,9 +70,13 @@ func (a *app) candidates(gen int64) (appclient.CleanupManifest, error) {
 	if err != nil {
 		return appclient.CleanupManifest{}, err
 	}
-	defer root.Close()
+	defer func() {
+		if cerr := root.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
 
-	manifest := appclient.CleanupManifest{Generation: gen}
+	manifest = appclient.CleanupManifest{Generation: gen}
 	for _, e := range entries {
 		if strings.HasPrefix(e.name, maydayDir+"/") {
 			continue // tombstones and quarantine are never candidates
@@ -100,12 +111,12 @@ func (a *app) candidates(gen int64) (appclient.CleanupManifest, error) {
 func (a *app) cleanup(w http.ResponseWriter, r *http.Request) {
 	var req appclient.CleanupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{errorKey: err.Error()})
 		return
 	}
 	result, err := a.runCleanup(req)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusConflict, map[string]any{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -128,8 +139,8 @@ type tombstoned struct {
 	inode uint64
 }
 
-func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult, error) {
-	result := appclient.CleanupResult{LeaseID: req.Lease.ID}
+func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.CleanupResult, err error) {
+	result = appclient.CleanupResult{LeaseID: req.Lease.ID}
 	if req.Lease.ID == "" {
 		return result, fmt.Errorf("cleanup lease is required")
 	}
@@ -142,7 +153,7 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	status, ok := a.checkpoints[gen]
 	entries := append([]tarEntry(nil), a.entries[gen]...)
 	a.checkMu.Unlock()
-	if !ok || status.State != "done" {
+	if !ok || status.State != stateDone {
 		return result, fmt.Errorf("generation %d has no verified checkpoint", gen)
 	}
 
@@ -165,7 +176,11 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	if err != nil {
 		return result, err
 	}
-	defer root.Close()
+	defer func() {
+		if cerr := root.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
 
 	tombRel := filepath.Join(maydayDir, "tombstones",
 		fmt.Sprintf("%d-%s.jsonl", gen, strings.ReplaceAll(req.Lease.ID, "/", "_")))
@@ -176,7 +191,11 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	if err != nil {
 		return result, err
 	}
-	defer tomb.Close()
+	defer func() {
+		if cerr := tomb.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
 	enc := json.NewEncoder(tomb)
 	record := func(path string, size int64, ino uint64, action string) {
 		_ = enc.Encode(tombstone{
@@ -196,30 +215,7 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	}
 
 	// 1. Tombstone: rename to trash on the same filesystem, keep the bytes.
-	var pending []tombstoned
-	for name := range approved {
-		rec, known := byName[name]
-		if !known || !filepath.IsLocal(name) || strings.HasPrefix(name, maydayDir+"/") {
-			continue
-		}
-		info, err := root.Lstat(name)
-		if err != nil || !info.Mode().IsRegular() || hardLinked(info) {
-			continue
-		}
-		if inode(info) != rec.inode || info.Size() != rec.size || !info.ModTime().Equal(rec.modTime) {
-			record(name, info.Size(), inode(info), "skipped-changed")
-			continue
-		}
-		trash := filepath.Join(maydayDir, "trash", strconv.FormatInt(gen, 10), name)
-		if err := root.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
-			continue
-		}
-		record(name, info.Size(), inode(info), "tombstoned")
-		if err := root.Rename(name, trash); err != nil {
-			continue
-		}
-		pending = append(pending, tombstoned{path: name, trash: trash, size: info.Size(), inode: inode(info)})
-	}
+	pending := a.tombstone(root, byName, approved, gen, req.Roots, record)
 
 	// 2. Grace: readers already holding a file finish before it is removed.
 	// shortcut: a fixed short grace, because this workload keeps no long
@@ -260,6 +256,65 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	log.Printf("cleanup %s: candidates=%d unlinked=%d held=%d reclaimed=%d",
 		req.Lease.ID, result.CandidateBytes, result.UnlinkedBytes, result.HeldOpenBytes, result.ReclaimedBytes)
 	return result, nil
+}
+
+// tombstone moves each approved candidate into trash, skipping anything
+// unknown, changed, hard-linked, outside the cleanup roots, or
+// un-renamable. It returns the files waiting out the grace period.
+func (a *app) tombstone(root *os.Root, byName map[string]tarEntry,
+	approved map[string]appclient.CleanupCandidate, gen int64, roots []string,
+	record func(path string, size int64, ino uint64, action string)) []tombstoned {
+	var pending []tombstoned
+	for name := range approved {
+		rec, known := byName[name]
+		if !known || !filepath.IsLocal(name) || strings.HasPrefix(name, maydayDir+"/") {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || hardLinked(info) {
+			continue
+		}
+		if !underRoots(roots, a.dir, name) {
+			record(name, info.Size(), inode(info), "skipped-outside-roots")
+			continue
+		}
+		if inode(info) != rec.inode || info.Size() != rec.size || !info.ModTime().Equal(rec.modTime) {
+			record(name, info.Size(), inode(info), "skipped-changed")
+			continue
+		}
+		trash := filepath.Join(maydayDir, "trash", strconv.FormatInt(gen, 10), name)
+		if err := root.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
+			continue
+		}
+		record(name, info.Size(), inode(info), "tombstoned")
+		if err := root.Rename(name, trash); err != nil {
+			continue
+		}
+		pending = append(pending, tombstoned{path: name, trash: trash, size: info.Size(), inode: inode(info)})
+	}
+	return pending
+}
+
+// underRoots reports whether the app-relative candidate resolves inside one
+// of the Policy's cleanup roots. Only the app can do this check: the
+// controller sees app-relative paths, while the roots are absolute and only
+// the app knows its own directory. An empty root list means the Policy sets
+// no bound, so everything the app offers is allowed.
+func underRoots(roots []string, dir, name string) bool {
+	if len(roots) == 0 {
+		return true
+	}
+	resolved := filepath.Join(dir, name)
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		clean := filepath.Clean(root)
+		if resolved == clean || strings.HasPrefix(resolved, clean+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // heldOpenBytes counts bytes whose name is gone but a process still holds the

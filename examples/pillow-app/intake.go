@@ -149,7 +149,7 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 
 	name := fmt.Sprintf("upload-%d.jpg", a.uploadSeq.Add(1))
 	if err := a.writeImage(filepath.Join(a.dir, name), a.block); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{errorKey: err.Error()})
 		return
 	}
 	if key != "" {

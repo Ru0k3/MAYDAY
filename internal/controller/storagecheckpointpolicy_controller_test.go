@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -44,12 +45,19 @@ func (s stubUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodU
 	return s, nil
 }
 
+// failingUsage stands in for a dead kubelet: every read fails.
+type failingUsage struct{ err error }
+
+func (f failingUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
+	return nil, f.err
+}
+
 // stubEvents records emitted events so tests can assert on them.
 type stubEvents struct {
 	messages []string
 }
 
-func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reason, action, note string, args ...interface{}) {
+func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reason, action, note string, args ...any) {
 	s.messages = append(s.messages, fmt.Sprintf("%s %s: %s", eventType, reason, fmt.Sprintf(note, args...)))
 }
 
@@ -73,12 +81,12 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: namespace,
-				Labels:    map[string]string{"app": "mayday-test"},
+				Labels:    map[string]string{testAppName: "mayday-test"},
 			},
 			Spec: corev1.PodSpec{
 				NodeName: "node-a",
 				Containers: []corev1.Container{{
-					Name:  "app",
+					Name:  testAppName,
 					Image: "example/app:test",
 					Resources: corev1.ResourceRequirements{
 						Limits: corev1.ResourceList{
@@ -94,7 +102,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		policy = &storagev1alpha1.StorageCheckpointPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
 			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-				Selector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "mayday-test"}},
+				Selector: metav1.LabelSelector{MatchLabels: map[string]string{testAppName: "mayday-test"}},
 				Storage: storagev1alpha1.StorageRef{
 					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
 				},
@@ -185,6 +193,31 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 
+		// Seed an in-progress incident: a paused Pod with a checkpoint and
+		// a cleanup in flight. The next reconcile must clear all of it.
+		seeded := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, seeded)).To(Succeed())
+		seeded.Status.Paused = true
+		seeded.Status.PausedPodUID = string(smaller.UID)
+		seeded.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+		seeded.Status.CheckpointGeneration = 1
+		seeded.Status.CheckpointState = "creating"
+		seeded.Status.CheckpointLevel = "transport"
+		seeded.Status.CheckpointSizeBytes = 1234
+		seeded.Status.CheckpointAttempts = 1
+		seeded.Status.CheckpointError = "boom"
+		seeded.Status.LastCheckpointGeneration = 1
+		seeded.Status.CleanupState = stateFailed
+		seeded.Status.CleanupAttempts = 2
+		seeded.Status.CleanupError = "bam"
+		seeded.Status.LastCleanupGeneration = 1
+		seeded.Status.CleanupUsageBeforeBytes = 900
+		seeded.Status.CleanupMeasured = true
+		seeded.Status.LastCleanupReport = &storagev1alpha1.CleanupReport{
+			CandidateBytes: 10, UnlinkedBytes: 5, HeldOpenBytes: 0, ReclaimedBytes: 5,
+		}
+		Expect(k8sClient.Status().Update(ctx, seeded)).To(Succeed())
+
 		for _, pod := range []*corev1.Pod{smaller, larger} {
 			Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
 			Eventually(func() bool {
@@ -207,6 +240,70 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.WindowSeconds).To(BeZero())
 		Expect(updated.Status.Phase).To(Equal("Normal"))
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
+		Expect(updated.Status.Paused).To(BeFalse())
+		Expect(updated.Status.PausedPodUID).To(BeEmpty())
+		Expect(updated.Status.RecoveryStartedAt).To(BeNil())
+		Expect(updated.Status.CheckpointGeneration).To(BeZero())
+		Expect(updated.Status.CheckpointState).To(BeEmpty())
+		Expect(updated.Status.CheckpointLevel).To(BeEmpty())
+		Expect(updated.Status.CheckpointSizeBytes).To(BeZero())
+		Expect(updated.Status.CheckpointAttempts).To(BeZero())
+		Expect(updated.Status.CheckpointError).To(BeEmpty())
+		Expect(updated.Status.LastCheckpointGeneration).To(BeZero())
+		Expect(updated.Status.CleanupState).To(BeEmpty())
+		Expect(updated.Status.CleanupAttempts).To(BeZero())
+		Expect(updated.Status.CleanupError).To(BeEmpty())
+		Expect(updated.Status.LastCleanupGeneration).To(BeZero())
+		Expect(updated.Status.CleanupUsageBeforeBytes).To(BeZero())
+		Expect(updated.Status.CleanupMeasured).To(BeFalse())
+		Expect(updated.Status.LastCleanupReport).To(BeNil())
+	})
+
+	It("rejects an empty selector instead of matching every Pod", func() {
+		empty := &storagev1alpha1.StorageCheckpointPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: testEmptySelector, Namespace: namespace},
+			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
+				Selector: metav1.LabelSelector{},
+				Storage: storagev1alpha1.StorageRef{
+					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
+				},
+				AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080},
+			},
+		}
+		Expect(k8sClient.Create(ctx, empty)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, empty))).To(Succeed())
+		})
+
+		events := &stubEvents{}
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: events,
+			Usage: stubUsage{
+				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
+			},
+		}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: testEmptySelector, Namespace: namespace}})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: testEmptySelector, Namespace: namespace}, updated)).To(Succeed())
+		Expect(updated.Status.ObservedPod).To(BeEmpty())
+		Expect(events.messages).To(ContainElement(ContainSubstring("InvalidSelector")))
+	})
+
+	It("backs off when every node read fails", func() {
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			Usage:    failingUsage{err: errors.New("kubelet down")},
+		}
+		// The fixture Policy has no pollInterval, so the default 10s applies.
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(3 * 10 * time.Second))
 	})
 
 	It("publishes the least-squares velocity and TTE for the worst Pod", func() {

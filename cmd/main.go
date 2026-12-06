@@ -186,6 +186,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The manager does not expose a kubernetes.Interface, and the kubelet
+	// Summary call needs a raw REST client, so this clientset is built from
+	// the manager's own config (shared, not a second config). Removing it
+	// would mean decoding the Summary JSON through the manager's typed
+	// client — a restructure, not a cleanup (audit 8).
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "Failed to create clientset")

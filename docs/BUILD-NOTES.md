@@ -156,8 +156,11 @@ pointed at a dead IP.
   not in a sidecar. Section 10.5 recommends the sidecar and Section 16.2 keeps
   placement open, so this is a recorded choice, not a settled answer. The app owns
   the single root it writes (`-dir`); the controller never widens it. `spec.cleanupRoots`
-  is not enforced by the controller yet because manifest paths are app-relative and
-  the app is the only executor; the root mapping belongs with the sidecar decision.
+  is enforced by the app, not the controller: manifest paths are app-relative while
+  the roots are absolute, and only the app knows its own directory, so the controller
+  sends the roots in the cleanup request and the app refuses candidates that resolve
+  outside them (audit fix, Dec 6). An app that ignores the roots is not bounded by
+  the controller; the root mapping belongs with the sidecar decision.
 - Contract spelling follows the guide: `GET /mayday/cleanupcandidates?generation=N`
   and `POST /mayday/cleanup`. The app classifies every file the verified checkpoint
   captured: `hard-linked`, `changed-since-checkpoint`, or `completed-output`. Only
@@ -431,7 +434,10 @@ and 0 false. B is marginally cheaper and has a lower median on two traces, but
 its warning-time error is worse and it also misses the burst without the check.
 E costs 2.6x for no warning-time gain. A is kept as the baseline and B, D and E
 stay in `algorithms.go` for the replay harness; the harness and the five traces
-are checked in so the choice can be re-run.
+are checked in so the choice can be re-run. The replay keeps a frozen 70s
+budget (traceUpload 30s) so the benchmark stays comparable; the shipped
+controller sizes Upload per reconcile from the measured 8.9 ms/MiB
+(`predict.UploadDuration`, audit fix Dec 6).
 
 ## Status per build step
 
@@ -441,11 +447,20 @@ are checked in so the choice can be re-run.
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes. Superseded at step 10: the shipped estimator is C (least-squares over six intervals) plus the burst check. |
-| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
+| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Upload in `warningConfig` is sized per reconcile from measured throughput (8.9 ms/MiB, Benchmark 2); Pause, Checkpoint, Verify, Cleanup, Buffer and the margin are still guesses — pause and cleanup wall-clock times were never measured (audit fix, Dec 6). |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
 | 8. Slow resume + retry budget | done: the example app ramps intake 10% -> 50% -> 100% in 5s steps; `Recovery` gates resume on verified + measured cleanup and returns to Normal after a 30s settle; the flood client ships full-jitter backoff, `Retry-After`, a ~10% retry budget and idempotency keys. Two 30-job flood runs passed with no second Critical and 0 restarts (section above). |
 | 9. Packaging + overhead | done: Helm chart at `charts/mayday` (CRD, Section 5.3 RBAC, one Deployment), `docs/INSTALL.md`, fresh-cluster install/uninstall verified. Benchmark 4: 1.6-1.7m CPU, 18-19Mi working set, ~41 API requests/min flat from 1 to 3 Pods on one node, against a 50m/64Mi request budget. |
 | 10. Algorithm selection | done: five estimators replayed over the five recorded traces at the 10s poll; C (least-squares over six intervals) plus the last-interval burst check ships as `predict.Estimate`. Benchmarks 1 and 3 reported above; traces and the replay harness are checked in. |
+
+## End-to-end tests
+
+`test/e2e` runs against a dedicated kind cluster and needs the internet: it
+creates a `curl-metrics` Pod from `curlimages/curl:latest` to probe the
+metrics endpoint, and the image is pulled from the public registry. On a host
+without internet (this lab included) the e2e suite cannot run as written;
+import the image into the cluster first (`kind load docker-image` or the
+k3d equivalent) instead of swapping the image without evidence.
 

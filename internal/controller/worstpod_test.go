@@ -35,7 +35,7 @@ func benchPod(name string) corev1.Pod {
 			Containers: []corev1.Container{{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+						corev1.ResourceEphemeralStorage: resource.MustParse(testOneGi),
 					},
 				},
 			}},
@@ -69,5 +69,44 @@ func TestWorstPodHigherUsageWinsDespiteName(t *testing.T) {
 	worst, used, ok := r.worstPod([]corev1.Pod{benchPod("bench-a"), b}, time.Minute)
 	if !ok || worst.Name != "bench-b" || used != 200 {
 		t.Fatalf("worstPod = %s/%d/%t, want bench-b/200/true", worst.Name, used, ok)
+	}
+}
+
+func limitPod(initLimits, appLimits []string) corev1.Pod {
+	limits := func(v string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse(v)}
+	}
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod"}}
+	for _, v := range initLimits {
+		pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{Resources: corev1.ResourceRequirements{Limits: limits(v)}})
+	}
+	for _, v := range appLimits {
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Resources: corev1.ResourceRequirements{Limits: limits(v)}})
+	}
+	return pod
+}
+
+func TestPodEphemeralLimit(t *testing.T) {
+	oneGi := int64(1 << 30)
+	tests := []struct {
+		name string
+		init []string
+		app  []string
+		want int64
+	}{
+		{"app only", nil, []string{testOneGi}, oneGi},
+		{"two app containers sum", nil, []string{testOneGi, "2Gi"}, 3 * oneGi},
+		{"init below app sum", []string{testOneGi}, []string{testOneGi}, oneGi},
+		{"two init containers do not sum", []string{testOneGi, testOneGi}, []string{testOneGi}, oneGi},
+		{"largest init wins", []string{"3Gi"}, []string{testOneGi}, 3 * oneGi},
+		{"init only", []string{"2Gi"}, nil, 2 * oneGi},
+		{"no limits", nil, nil, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := podEphemeralLimit(limitPod(tt.init, tt.app)); got != tt.want {
+				t.Errorf("podEphemeralLimit = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }

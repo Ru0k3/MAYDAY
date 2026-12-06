@@ -28,8 +28,8 @@ import (
 
 func TestBeginNewGeneration(t *testing.T) {
 	done := &storagev1alpha1.StorageCheckpointPolicyStatus{
-		CheckpointGeneration: 1, LastCheckpointGeneration: 1, CheckpointState: "verified",
-		LastCleanupGeneration: 1, CleanupState: "done", CleanupMeasured: true,
+		CheckpointGeneration: 1, LastCheckpointGeneration: 1, CheckpointState: stateVerified,
+		LastCleanupGeneration: 1, CleanupState: stateDone, CleanupMeasured: true,
 	}
 	if !beginNewGeneration(done, predict.LevelWarning) {
 		t.Fatal("a new crisis after completed reclamation did not rotate the generation")
@@ -47,15 +47,15 @@ func TestBeginNewGeneration(t *testing.T) {
 
 func TestHoldIncompleteIntervention(t *testing.T) {
 	inProgress := &storagev1alpha1.StorageCheckpointPolicyStatus{
-		CheckpointGeneration: 1, CheckpointState: "done", LastCleanupGeneration: 0,
+		CheckpointGeneration: 1, CheckpointState: stateDone, LastCleanupGeneration: 0,
 	}
 	verified := &storagev1alpha1.StorageCheckpointPolicyStatus{
-		CheckpointGeneration: 1, CheckpointState: "verified", LastCleanupGeneration: 1,
-		CleanupState: "done", CleanupMeasured: true,
+		CheckpointGeneration: 1, CheckpointState: stateVerified, LastCleanupGeneration: 1,
+		CleanupState: stateDone, CleanupMeasured: true,
 	}
 	unmeasured := &storagev1alpha1.StorageCheckpointPolicyStatus{
-		CheckpointGeneration: 1, CheckpointState: "verified", LastCleanupGeneration: 1,
-		CleanupState: "done",
+		CheckpointGeneration: 1, CheckpointState: stateVerified, LastCleanupGeneration: 1,
+		CleanupState: stateDone,
 	}
 
 	tests := []struct {
@@ -86,7 +86,7 @@ func TestHoldIncompleteIntervention(t *testing.T) {
 func TestApplyRecovery(t *testing.T) {
 	measured := &storagev1alpha1.StorageCheckpointPolicyStatus{
 		CheckpointGeneration: 1, LastCleanupGeneration: 1,
-		CleanupState: "done", CleanupMeasured: true,
+		CleanupState: stateDone, CleanupMeasured: true,
 	}
 	started := metav1.NewTime(time.Now().Add(-recoverySettle - time.Second))
 
@@ -101,7 +101,7 @@ func TestApplyRecovery(t *testing.T) {
 		{"verified cleanup enters recovery", predict.LevelCritical, predict.LevelNormal, measured, predict.LevelRecovery, true},
 		{"warning can enter recovery", predict.LevelWarning, predict.LevelNotice, measured, predict.LevelRecovery, true},
 		{"unmeasured cleanup does not", predict.LevelCritical, predict.LevelNormal,
-			&storagev1alpha1.StorageCheckpointPolicyStatus{CheckpointGeneration: 1, LastCleanupGeneration: 1, CleanupState: "done"},
+			&storagev1alpha1.StorageCheckpointPolicyStatus{CheckpointGeneration: 1, LastCleanupGeneration: 1, CleanupState: stateDone},
 			predict.LevelNormal, false},
 		{"risk still present does not", predict.LevelCritical, predict.LevelWarning, measured, predict.LevelWarning, false},
 		{"recovery settles to normal", predict.LevelRecovery, predict.LevelRecovery,

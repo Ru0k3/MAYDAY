@@ -26,10 +26,21 @@ import (
 	"time"
 )
 
+// Shared test fixtures.
+const (
+	testBasePath   = "/mayday"
+	testPodUID     = "pod-uid"
+	testImageName  = "a.jpg"
+	testImageNameB = "b.jpg"
+	testLeaseID    = "lease-1"
+	// testFileContent is the content written into the test image files.
+	testFileContent = "aaaa"
+)
+
 func newTestApp(t *testing.T) (*app, *httptest.Server) {
 	t.Helper()
 	a := &app{
-		basePath:    "/mayday",
+		basePath:    testBasePath,
 		dir:         t.TempDir(),
 		every:       5 * time.Millisecond,
 		size:        1 << 10,
@@ -64,14 +75,22 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func post(t *testing.T, url, incidentID string) *http.Response {
+func post(t *testing.T, url string) *http.Response {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"incidentId": incidentID})
+	body, _ := json.Marshal(map[string]string{"incidentId": "inc-1"})
 	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// closeBody checks the error from closing a test response body.
+func closeBody(t *testing.T, resp *http.Response) {
+	t.Helper()
+	if err := resp.Body.Close(); err != nil {
+		t.Errorf("close response body: %v", err)
+	}
 }
 
 func get(t *testing.T, url string) int {
@@ -80,7 +99,7 @@ func get(t *testing.T, url string) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	return resp.StatusCode
 }
 
@@ -89,8 +108,8 @@ func TestPauseStopsFillAndKeepsLiveness(t *testing.T) {
 
 	eventually(t, "the first image", func() bool { return countFiles(t, a.dir) > 0 })
 
-	resp := post(t, srv.URL+"/mayday/pause", "inc-1")
-	resp.Body.Close()
+	resp := post(t, srv.URL+"/mayday/pause")
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pause = %d, want 200", resp.StatusCode)
 	}
@@ -111,14 +130,14 @@ func TestPauseStopsFillAndKeepsLiveness(t *testing.T) {
 	}
 
 	// Idempotent: a retried pause is still a success.
-	resp = post(t, srv.URL+"/mayday/pause", "inc-1")
-	resp.Body.Close()
+	resp = post(t, srv.URL+"/mayday/pause")
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("repeated pause = %d, want 200", resp.StatusCode)
 	}
 
-	resp = post(t, srv.URL+"/mayday/resume", "inc-1")
-	resp.Body.Close()
+	resp = post(t, srv.URL+"/mayday/resume")
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("resume = %d, want 200", resp.StatusCode)
 	}

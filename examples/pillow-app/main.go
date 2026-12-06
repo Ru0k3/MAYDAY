@@ -214,7 +214,7 @@ func (a *app) writeImage(path string, block []byte) error {
 	return a.writeSized(path, block, a.size)
 }
 
-func (a *app) writeSized(path string, block []byte, size int64) error {
+func (a *app) writeSized(path string, block []byte, size int64) (err error) {
 	if len(block) == 0 {
 		block = make([]byte, 1<<20)
 	}
@@ -222,12 +222,13 @@ func (a *app) writeSized(path string, block []byte, size int64) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	for written := int64(0); written < size; {
-		n := int64(len(block))
-		if size-written < n {
-			n = size - written
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
 		}
+	}()
+	for written := int64(0); written < size; {
+		n := min(size-written, int64(len(block)))
 		if _, err := f.Write(block[:n]); err != nil {
 			return err
 		}

@@ -36,6 +36,19 @@ import (
 	// +kubebuilder:scaffold:imports
 )
 
+// Shared test fixtures: Pod identity, endpoint, and expected actions.
+const (
+	testAppName       = "app"
+	testPodIP         = "10.0.0.1"
+	testPodUID        = "pod-uid"
+	testOtherPodUID   = "other-uid"
+	testPauseAction   = "pause"
+	testResumeAction  = "resume"
+	testEmptySelector = "empty-selector"
+	testOneGi         = "1Gi"
+	testBasePath      = "/mayday"
+)
+
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
