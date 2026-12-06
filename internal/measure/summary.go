@@ -49,10 +49,6 @@ type PodUsage struct {
 	// Measured is false when the kubelet sent no ephemeral-storage block for
 	// this Pod (older kubelets). Callers must not read UsedBytes then.
 	Measured bool
-	// Containers and Volumes are attribution only, never the trigger: a Pod's
-	// containers share one ephemeral-storage budget.
-	Containers map[string]int64
-	Volumes    map[string]int64
 }
 
 // Provider returns ephemeral-storage usage for every Pod on a node.
@@ -100,15 +96,6 @@ func Parse(raw []byte) (map[types.UID]PodUsage, error) {
 				UID       types.UID `json:"uid"`
 			} `json:"podRef"`
 			EphemeralStorage *fsStats `json:"ephemeral-storage"`
-			Containers       []struct {
-				Name   string   `json:"name"`
-				Rootfs *fsStats `json:"rootfs"`
-				Logs   *fsStats `json:"logs"`
-			} `json:"containers"`
-			Volume []struct {
-				Name      string `json:"name"`
-				UsedBytes int64  `json:"usedBytes"`
-			} `json:"volume"`
 		} `json:"pods"`
 	}
 	if err := json.Unmarshal(raw, &summary); err != nil {
@@ -121,29 +108,14 @@ func Parse(raw []byte) (map[types.UID]PodUsage, error) {
 			continue
 		}
 		p := PodUsage{
-			UID:        pod.PodRef.UID,
-			Namespace:  pod.PodRef.Namespace,
-			Name:       pod.PodRef.Name,
-			Measured:   pod.EphemeralStorage != nil,
-			Containers: make(map[string]int64, len(pod.Containers)),
-			Volumes:    make(map[string]int64, len(pod.Volume)),
+			UID:       pod.PodRef.UID,
+			Namespace: pod.PodRef.Namespace,
+			Name:      pod.PodRef.Name,
+			Measured:  pod.EphemeralStorage != nil,
 		}
 		if pod.EphemeralStorage != nil {
 			p.Time = pod.EphemeralStorage.Time.Time
 			p.UsedBytes = pod.EphemeralStorage.UsedBytes
-		}
-		for _, c := range pod.Containers {
-			var bytes int64
-			if c.Rootfs != nil {
-				bytes += c.Rootfs.UsedBytes
-			}
-			if c.Logs != nil {
-				bytes += c.Logs.UsedBytes
-			}
-			p.Containers[c.Name] = bytes
-		}
-		for _, v := range pod.Volume {
-			p.Volumes[v.Name] = v.UsedBytes
 		}
 		usage[p.UID] = p
 	}
