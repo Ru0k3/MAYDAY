@@ -23,7 +23,7 @@ import (
 
 func TestRetryBudgetCapsAndRefills(t *testing.T) {
 	b := newBudget(100) // 10 retries
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if !b.take(time.Second) {
 			t.Fatalf("retry %d refused inside a full budget", i)
 		}
@@ -41,11 +41,11 @@ func TestRetryBudgetCapsAndRefills(t *testing.T) {
 
 func TestNextWaitStaysUnderTheCap(t *testing.T) {
 	for attempt := 1; attempt < 12; attempt++ {
-		if wait := nextWait(0, "", attempt); wait < 0 || wait >= 30*time.Second {
+		if wait := nextWait("", attempt); wait < 0 || wait >= 30*time.Second {
 			t.Fatalf("attempt %d wait = %s, want [0, 30s)", attempt, wait)
 		}
 	}
-	if wait := nextWait(0, "2", 1); wait >= 30*time.Second {
+	if wait := nextWait("2", 1); wait >= 30*time.Second {
 		t.Fatalf("wait with Retry-After = %s, want below the cap", wait)
 	}
 }

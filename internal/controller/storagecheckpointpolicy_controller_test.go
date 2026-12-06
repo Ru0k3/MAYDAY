@@ -57,7 +57,7 @@ type stubEvents struct {
 	messages []string
 }
 
-func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reason, action, note string, args ...interface{}) {
+func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reason, action, note string, args ...any) {
 	s.messages = append(s.messages, fmt.Sprintf("%s %s: %s", eventType, reason, fmt.Sprintf(note, args...)))
 }
 
@@ -81,12 +81,12 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: namespace,
-				Labels:    map[string]string{"app": "mayday-test"},
+				Labels:    map[string]string{testAppName: "mayday-test"},
 			},
 			Spec: corev1.PodSpec{
 				NodeName: "node-a",
 				Containers: []corev1.Container{{
-					Name:  "app",
+					Name:  testAppName,
 					Image: "example/app:test",
 					Resources: corev1.ResourceRequirements{
 						Limits: corev1.ResourceList{
@@ -102,7 +102,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		policy = &storagev1alpha1.StorageCheckpointPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
 			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-				Selector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "mayday-test"}},
+				Selector: metav1.LabelSelector{MatchLabels: map[string]string{testAppName: "mayday-test"}},
 				Storage: storagev1alpha1.StorageRef{
 					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
 				},
@@ -207,7 +207,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		seeded.Status.CheckpointAttempts = 1
 		seeded.Status.CheckpointError = "boom"
 		seeded.Status.LastCheckpointGeneration = 1
-		seeded.Status.CleanupState = "failed"
+		seeded.Status.CleanupState = stateFailed
 		seeded.Status.CleanupAttempts = 2
 		seeded.Status.CleanupError = "bam"
 		seeded.Status.LastCleanupGeneration = 1
@@ -261,7 +261,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 
 	It("rejects an empty selector instead of matching every Pod", func() {
 		empty := &storagev1alpha1.StorageCheckpointPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "empty-selector", Namespace: namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: testEmptySelector, Namespace: namespace},
 			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
 				Selector: metav1.LabelSelector{},
 				Storage: storagev1alpha1.StorageRef{
@@ -284,11 +284,11 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 				smaller.UID: {UID: smaller.UID, Time: time.Now(), UsedBytes: 900, Measured: true},
 			},
 		}
-		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "empty-selector", Namespace: namespace}})
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: testEmptySelector, Namespace: namespace}})
 		Expect(err).NotTo(HaveOccurred())
 
 		updated := &storagev1alpha1.StorageCheckpointPolicy{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "empty-selector", Namespace: namespace}, updated)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: testEmptySelector, Namespace: namespace}, updated)).To(Succeed())
 		Expect(updated.Status.ObservedPod).To(BeEmpty())
 		Expect(events.messages).To(ContainElement(ContainSubstring("InvalidSelector")))
 	})

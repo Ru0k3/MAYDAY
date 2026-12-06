@@ -35,7 +35,7 @@ func benchPod(name string) corev1.Pod {
 			Containers: []corev1.Container{{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+						corev1.ResourceEphemeralStorage: resource.MustParse(testOneGi),
 					},
 				},
 			}},
@@ -94,11 +94,11 @@ func TestPodEphemeralLimit(t *testing.T) {
 		app  []string
 		want int64
 	}{
-		{"app only", nil, []string{"1Gi"}, oneGi},
-		{"two app containers sum", nil, []string{"1Gi", "2Gi"}, 3 * oneGi},
-		{"init below app sum", []string{"1Gi"}, []string{"1Gi"}, oneGi},
-		{"two init containers do not sum", []string{"1Gi", "1Gi"}, []string{"1Gi"}, oneGi},
-		{"largest init wins", []string{"3Gi"}, []string{"1Gi"}, 3 * oneGi},
+		{"app only", nil, []string{testOneGi}, oneGi},
+		{"two app containers sum", nil, []string{testOneGi, "2Gi"}, 3 * oneGi},
+		{"init below app sum", []string{testOneGi}, []string{testOneGi}, oneGi},
+		{"two init containers do not sum", []string{testOneGi, testOneGi}, []string{testOneGi}, oneGi},
+		{"largest init wins", []string{"3Gi"}, []string{testOneGi}, 3 * oneGi},
 		{"init only", []string{"2Gi"}, nil, 2 * oneGi},
 		{"no limits", nil, nil, 0},
 	}

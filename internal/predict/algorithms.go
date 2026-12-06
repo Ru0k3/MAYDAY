@@ -17,7 +17,7 @@ limitations under the License.
 package predict
 
 import (
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -225,7 +225,7 @@ func medianSlope(samples []Sample) (float64, bool) {
 		return 0, false
 	}
 	slopes := make([]float64, 0, len(samples)*(len(samples)-1)/2)
-	for i := 0; i < len(samples); i++ {
+	for i := range samples {
 		for j := i + 1; j < len(samples); j++ {
 			delta := samples[j].Time.Sub(samples[i].Time).Seconds()
 			if delta <= 0 {
@@ -237,7 +237,7 @@ func medianSlope(samples []Sample) (float64, bool) {
 	if len(slopes) == 0 {
 		return 0, false
 	}
-	sort.Float64s(slopes)
+	slices.Sort(slopes)
 	middle := len(slopes) / 2
 	if len(slopes)%2 == 1 {
 		return slopes[middle], true

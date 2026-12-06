@@ -83,10 +83,18 @@ var warningConfig = predict.WarningConfig{
 	DecisionMargin: 10 * time.Second,
 }
 
+// State strings stored in Policy status. A typo here would invent a new
+// state, so they live in one place.
+const (
+	stateVerified = "verified"
+	stateFailed   = "failed"
+	stateDone     = "done"
+)
+
 // EventRecorder is the one method MAYDAY uses from the controller-runtime
 // recorder, so tests need a four-line stub instead of the full interface.
 type EventRecorder interface {
-	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
+	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...any)
 }
 
 // App is the Section 11 application contract. Nil disables pause/resume and
@@ -324,57 +332,8 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
-		// keep looking healthy, and the incident ends with the Pod — a
-		// replacement Pod starts a fresh incident, not the old one's
-		// checkpoint, cleanup or pause state.
-		clear := status.ObservedPod != "" ||
-			status.ObservedUsageBytes != 0 ||
-			status.VelocityBytesPerSec != 0 ||
-			status.TimeToEvictionSeconds != nil ||
-			status.SampleCount != 0 ||
-			status.MeasurementTime != nil ||
-			status.WindowSeconds != 0 ||
-			status.Phase != string(predict.LevelNormal) ||
-			status.Paused || status.PausedPodUID != "" ||
-			status.RecoveryStartedAt != nil ||
-			status.CheckpointGeneration != 0 || status.CheckpointState != "" ||
-			status.CheckpointLevel != "" || status.CheckpointSizeBytes != 0 ||
-			status.CheckpointAttempts != 0 || status.CheckpointError != "" ||
-			status.LastCheckpointGeneration != 0 ||
-			status.CleanupState != "" || status.CleanupAttempts != 0 ||
-			status.CleanupError != "" || status.LastCleanupGeneration != 0 ||
-			status.CleanupUsageBeforeBytes != 0 || status.CleanupMeasured ||
-			status.LastCleanupReport != nil
-		if clear {
-			status.ObservedPod = ""
-			status.ObservedUsageBytes = 0
-			status.VelocityBytesPerSec = 0
-			status.TimeToEvictionSeconds = nil
-			status.SampleCount = 0
-			status.MeasurementTime = nil
-			status.WindowSeconds = 0
-			status.Phase = string(predict.LevelNormal)
-			status.Paused = false
-			status.PausedPodUID = ""
-			status.RecoveryStartedAt = nil
-			status.CheckpointGeneration = 0
-			status.CheckpointState = ""
-			status.CheckpointLevel = ""
-			status.CheckpointSizeBytes = 0
-			status.CheckpointAttempts = 0
-			status.CheckpointError = ""
-			status.LastCheckpointGeneration = 0
-			status.CleanupState = ""
-			status.CleanupAttempts = 0
-			status.CleanupError = ""
-			status.LastCleanupGeneration = 0
-			status.CleanupUsageBeforeBytes = 0
-			status.CleanupMeasured = false
-			status.LastCleanupReport = nil
-			changed = true
-		}
-		if status.EstimateQuality != estimateInsufficient {
-			status.EstimateQuality = estimateInsufficient
+		// keep looking healthy, and the incident ends with the Pod.
+		if clearStaleStatus(status) {
 			changed = true
 		}
 	}
@@ -392,6 +351,67 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
 }
 
+// clearStaleStatus resets a Policy's status when no Pod is selected, so a
+// gone Pod cannot keep status and actions pointed at it, and a replacement
+// Pod starts a fresh incident instead of the old one's checkpoint, cleanup
+// or pause state. It reports whether anything changed.
+func clearStaleStatus(status *storagev1alpha1.StorageCheckpointPolicyStatus) bool {
+	changed := false
+	// The selected Pods are gone or have no sample: stale estimates must not
+	// keep looking healthy, and the incident ends with the Pod.
+	clear := status.ObservedPod != "" ||
+		status.ObservedUsageBytes != 0 ||
+		status.VelocityBytesPerSec != 0 ||
+		status.TimeToEvictionSeconds != nil ||
+		status.SampleCount != 0 ||
+		status.MeasurementTime != nil ||
+		status.WindowSeconds != 0 ||
+		status.Phase != string(predict.LevelNormal) ||
+		status.Paused || status.PausedPodUID != "" ||
+		status.RecoveryStartedAt != nil ||
+		status.CheckpointGeneration != 0 || status.CheckpointState != "" ||
+		status.CheckpointLevel != "" || status.CheckpointSizeBytes != 0 ||
+		status.CheckpointAttempts != 0 || status.CheckpointError != "" ||
+		status.LastCheckpointGeneration != 0 ||
+		status.CleanupState != "" || status.CleanupAttempts != 0 ||
+		status.CleanupError != "" || status.LastCleanupGeneration != 0 ||
+		status.CleanupUsageBeforeBytes != 0 || status.CleanupMeasured ||
+		status.LastCleanupReport != nil
+	if clear {
+		status.ObservedPod = ""
+		status.ObservedUsageBytes = 0
+		status.VelocityBytesPerSec = 0
+		status.TimeToEvictionSeconds = nil
+		status.SampleCount = 0
+		status.MeasurementTime = nil
+		status.WindowSeconds = 0
+		status.Phase = string(predict.LevelNormal)
+		status.Paused = false
+		status.PausedPodUID = ""
+		status.RecoveryStartedAt = nil
+		status.CheckpointGeneration = 0
+		status.CheckpointState = ""
+		status.CheckpointLevel = ""
+		status.CheckpointSizeBytes = 0
+		status.CheckpointAttempts = 0
+		status.CheckpointError = ""
+		status.LastCheckpointGeneration = 0
+		status.CleanupState = ""
+		status.CleanupAttempts = 0
+		status.CleanupError = ""
+		status.LastCleanupGeneration = 0
+		status.CleanupUsageBeforeBytes = 0
+		status.CleanupMeasured = false
+		status.LastCleanupReport = nil
+		changed = true
+	}
+	if status.EstimateQuality != estimateInsufficient {
+		status.EstimateQuality = estimateInsufficient
+		changed = true
+	}
+	return changed
+}
+
 // manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is at
 // Warning or worse. Pause runs first at the same transition, then the app
 // quiesces and checkpoints. Checkpoint bytes never pass through the controller:
@@ -405,7 +425,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	// A verified generation may still need its cleanup retried. Without this,
 	// cleanup would run only on the reconcile that verified the checkpoint and
 	// a transient failure could never reach the attempt cap.
-	if status.CheckpointState == "verified" && status.LastCheckpointGeneration >= status.CheckpointGeneration {
+	if status.CheckpointState == stateVerified && status.LastCheckpointGeneration >= status.CheckpointGeneration {
 		if gen := status.LastCheckpointGeneration; status.LastCleanupGeneration < gen {
 			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
 			status.CleanupMeasured = false
@@ -415,7 +435,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	}
 	// A failing backend gets a capped number of attempts, then stays paused
 	// with the failure visible in status (Section 15).
-	if status.CheckpointState == "failed" && status.CheckpointAttempts >= maxCheckpointAttempts {
+	if status.CheckpointState == stateFailed && status.CheckpointAttempts >= maxCheckpointAttempts {
 		return
 	}
 
@@ -441,7 +461,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 
 	setInt64(&status.CheckpointGeneration, gen, changed)
 	if err != nil {
-		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointState, stateFailed, changed)
 		setString(&status.CheckpointError, err.Error(), changed)
 		status.CheckpointAttempts++
 		*changed = true
@@ -452,7 +472,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 
 	level2, verifyErr := checkpoint.Verify(report, checkpoint.Expect{Generation: gen, WorkloadID: string(pod.UID)})
 	if verifyErr != nil {
-		setString(&status.CheckpointState, "failed", changed)
+		setString(&status.CheckpointState, stateFailed, changed)
 		setString(&status.CheckpointError, verifyErr.Error(), changed)
 		status.CheckpointAttempts++
 		*changed = true
@@ -467,7 +487,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	setString(&status.CheckpointError, "", changed)
 
 	if level2.AtLeast(checkpoint.LevelRestore) {
-		setString(&status.CheckpointState, "verified", changed)
+		setString(&status.CheckpointState, stateVerified, changed)
 		setInt64(&status.LastCheckpointGeneration, gen, changed)
 		status.CheckpointAttempts = 0
 		*changed = true
@@ -490,10 +510,10 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
-	if status.CheckpointState != "verified" || status.LastCheckpointGeneration < gen {
+	if status.CheckpointState != stateVerified || status.LastCheckpointGeneration < gen {
 		return
 	}
-	if status.CleanupState == "failed" && status.CleanupAttempts >= maxCheckpointAttempts {
+	if status.CleanupState == stateFailed && status.CleanupAttempts >= maxCheckpointAttempts {
 		return
 	}
 
@@ -571,7 +591,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 	}
 
 	setInt64(&status.LastCleanupGeneration, gen, changed)
-	setString(&status.CleanupState, "done", changed)
+	setString(&status.CleanupState, stateDone, changed)
 	setString(&status.CleanupError, "", changed)
 	status.CleanupAttempts = 0
 	status.LastCleanupReport = &storagev1alpha1.CleanupReport{
@@ -587,7 +607,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 }
 
 func (r *StorageCheckpointPolicyReconciler) cleanupFailed(policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, gen int64, err error) {
-	status.CleanupState = "failed"
+	status.CleanupState = stateFailed
 	status.CleanupError = err.Error()
 	status.CleanupAttempts++
 	r.event(policy, corev1.EventTypeWarning, "CleanupFailed",
@@ -614,7 +634,7 @@ func setInt64(dst *int64, v int64, changed *bool) {
 // shortcut: the drop is attributed to the last cleanup while the same Pod is
 // observed; multi-Pod attribution waits for per-Pod cleanup state.
 func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, changed *bool) {
-	if status.CleanupState != "done" || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
+	if status.CleanupState != stateDone || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
 		return
 	}
 	after := status.ObservedUsageBytes
@@ -693,7 +713,7 @@ func beginNewGeneration(status *storagev1alpha1.StorageCheckpointPolicyStatus, l
 	if level != predict.LevelWarning && level != predict.LevelCritical {
 		return false
 	}
-	if status.CheckpointState != "verified" || status.CleanupState != "done" ||
+	if status.CheckpointState != stateVerified || status.CleanupState != stateDone ||
 		!status.CleanupMeasured || status.LastCleanupGeneration < status.CheckpointGeneration {
 		return false
 	}
@@ -720,7 +740,7 @@ func holdIncompleteIntervention(old, next predict.Level, status *storagev1alpha1
 	if status.CheckpointGeneration == 0 {
 		return next
 	}
-	complete := status.CheckpointState == "verified" &&
+	complete := status.CheckpointState == stateVerified &&
 		status.LastCleanupGeneration >= status.CheckpointGeneration &&
 		status.CleanupMeasured
 	if complete || phaseSeverity(next) >= phaseSeverity(old) {
@@ -749,7 +769,7 @@ func phaseSeverity(level predict.Level) int {
 func applyRecovery(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus, now time.Time) (predict.Level, bool) {
 	cleared := next == predict.LevelNormal || next == predict.LevelNotice
 	if (old == predict.LevelWarning || old == predict.LevelCritical) &&
-		status.CleanupState == "done" && status.CleanupMeasured &&
+		status.CleanupState == stateDone && status.CleanupMeasured &&
 		status.LastCleanupGeneration >= status.CheckpointGeneration && cleared {
 		return predict.LevelRecovery, true
 	}

@@ -28,16 +28,19 @@ import (
 	"time"
 )
 
+// Shared test fixture: the Pod IP used in endpoint URLs.
+const testPodIP = "10.0.0.1"
+
 func TestEndpointURL(t *testing.T) {
 	tests := []struct {
 		name string
 		ep   Endpoint
 		want string
 	}{
-		{"base path", Endpoint{PodIP: "10.0.0.1", Port: 8080, BasePath: "/mayday"}, "http://10.0.0.1:8080/mayday/pause"},
-		{"trailing slash", Endpoint{PodIP: "10.0.0.1", Port: 8080, BasePath: "/mayday/"}, "http://10.0.0.1:8080/mayday/pause"},
-		{"empty base", Endpoint{PodIP: "10.0.0.1", Port: 8080}, "http://10.0.0.1:8080/pause"},
-		{"root base", Endpoint{PodIP: "10.0.0.1", Port: 8080, BasePath: "/"}, "http://10.0.0.1:8080/pause"},
+		{"base path", Endpoint{PodIP: testPodIP, Port: 8080, BasePath: "/mayday"}, "http://10.0.0.1:8080/mayday/pause"},
+		{"trailing slash", Endpoint{PodIP: testPodIP, Port: 8080, BasePath: "/mayday/"}, "http://10.0.0.1:8080/mayday/pause"},
+		{"empty base", Endpoint{PodIP: testPodIP, Port: 8080}, "http://10.0.0.1:8080/pause"},
+		{"root base", Endpoint{PodIP: testPodIP, Port: 8080, BasePath: "/"}, "http://10.0.0.1:8080/pause"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

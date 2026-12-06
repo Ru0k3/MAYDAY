@@ -34,11 +34,11 @@ import (
 func checkpointApp(t *testing.T) *app {
 	t.Helper()
 	return &app{
-		basePath:    "/mayday",
+		basePath:    testBasePath,
 		dir:         t.TempDir(),
 		every:       0,
 		size:        1024,
-		podUID:      "pod-uid",
+		podUID:      testPodUID,
 		checkpoints: map[int64]appclient.CheckpointStatus{},
 	}
 }
@@ -123,7 +123,7 @@ func TestCheckpointFailsWhenNotDraining(t *testing.T) {
 
 func TestCheckpointReplaysKnownGeneration(t *testing.T) {
 	a := checkpointApp(t)
-	known := appclient.CheckpointStatus{State: "done", Generation: 5, WorkloadID: "pod-uid"}
+	known := appclient.CheckpointStatus{State: stateDone, Generation: 5, WorkloadID: testPodUID}
 	a.checkpoints[5] = known
 
 	body, _ := json.Marshal(appclient.CheckpointRequest{IncidentID: "i", Generation: 5})

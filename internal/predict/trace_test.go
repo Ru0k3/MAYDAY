@@ -17,11 +17,12 @@ limitations under the License.
 package predict
 
 import (
+	"cmp"
 	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 )
@@ -82,7 +83,7 @@ func loadTraces(t *testing.T) []usageTrace {
 		}
 		traces = append(traces, tr)
 	}
-	sort.Slice(traces, func(i, j int) bool { return traces[i].Name < traces[j].Name })
+	slices.SortFunc(traces, func(a, b usageTrace) int { return cmp.Compare(a.Name, b.Name) })
 	return traces
 }
 
@@ -92,7 +93,13 @@ func pollSamples(tr usageTrace) []Sample {
 	last := tr.Samples[len(tr.Samples)-1].T
 	var polls []Sample
 	for tick := 0.0; tick <= last; tick += tracePoll.Seconds() {
-		index := sort.Search(len(tr.Samples), func(i int) bool { return tr.Samples[i].T > tick }) - 1
+		// IndexFunc finds the first sample after the tick; -1 means every
+		// sample is at or before it, so the newest is the last one.
+		index := slices.IndexFunc(tr.Samples, func(s traceSample) bool { return s.T > tick })
+		if index == -1 {
+			index = len(tr.Samples)
+		}
+		index--
 		if index < 0 {
 			continue
 		}
@@ -182,7 +189,7 @@ func median(values []float64) float64 {
 	if len(values) == 0 {
 		return math.NaN()
 	}
-	sort.Float64s(values)
+	slices.Sort(values)
 	middle := len(values) / 2
 	if len(values)%2 == 1 {
 		return values[middle]

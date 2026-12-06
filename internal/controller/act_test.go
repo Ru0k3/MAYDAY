@@ -38,12 +38,12 @@ type fakeApp struct {
 }
 
 func (f *fakeApp) Pause(_ context.Context, ep appclient.Endpoint, id string) error {
-	f.calls = append(f.calls, "pause "+ep.URL("pause")+" "+id)
+	f.calls = append(f.calls, "pause "+ep.URL(testPauseAction)+" "+id)
 	return f.err
 }
 
 func (f *fakeApp) Resume(_ context.Context, ep appclient.Endpoint, id string) error {
-	f.calls = append(f.calls, "resume "+ep.URL("resume")+" "+id)
+	f.calls = append(f.calls, "resume "+ep.URL(testResumeAction)+" "+id)
 	return f.err
 }
 
@@ -66,12 +66,12 @@ func TestActOnTransitions(t *testing.T) {
 	policy := &storagev1alpha1.StorageCheckpointPolicy{
 		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-1")},
 		Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: "/mayday"},
+			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: testBasePath},
 		},
 	}
 	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "app", UID: types.UID("pod-uid")},
-		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+		ObjectMeta: metav1.ObjectMeta{Name: testAppName, UID: types.UID(testPodUID)},
+		Status:     corev1.PodStatus{PodIP: testPodIP},
 	}
 
 	tests := []struct {
@@ -81,17 +81,17 @@ func TestActOnTransitions(t *testing.T) {
 		level  predict.Level
 		want   string
 	}{
-		{"enters warning", false, "", predict.LevelWarning, "pause"},
-		{"skips to critical", false, "", predict.LevelCritical, "pause"},
-		{"already paused at critical", true, "pod-uid", predict.LevelCritical, ""},
-		{"stays paused through notice", true, "pod-uid", predict.LevelNotice, ""},
-		{"resumes at normal", true, "pod-uid", predict.LevelNormal, "resume"},
+		{"enters warning", false, "", predict.LevelWarning, testPauseAction},
+		{"skips to critical", false, "", predict.LevelCritical, testPauseAction},
+		{"already paused at critical", true, testPodUID, predict.LevelCritical, ""},
+		{"stays paused through notice", true, testPodUID, predict.LevelNotice, ""},
+		{"resumes at normal", true, testPodUID, predict.LevelNormal, testResumeAction},
 		{"notice does not pause", false, "", predict.LevelNormal, ""},
 		{"normal does not act", false, "", predict.LevelNormal, ""},
-		{"recovery resumes the ramp", true, "pod-uid", predict.LevelRecovery, "resume"},
-		{"recovery re-pauses on new risk", false, "", predict.LevelCritical, "pause"},
-		{"pause confirmed for another Pod is not this Pod", true, "other-uid", predict.LevelWarning, "pause"},
-		{"notice for another Pod does not hold the pause", true, "other-uid", predict.LevelNotice, ""},
+		{"recovery resumes the ramp", true, testPodUID, predict.LevelRecovery, testResumeAction},
+		{"recovery re-pauses on new risk", false, "", predict.LevelCritical, testPauseAction},
+		{"pause confirmed for another Pod is not this Pod", true, testOtherPodUID, predict.LevelWarning, testPauseAction},
+		{"notice for another Pod does not hold the pause", true, testOtherPodUID, predict.LevelNotice, ""},
 	}
 
 	for _, tt := range tests {
@@ -123,10 +123,10 @@ func TestActOnTransitions(t *testing.T) {
 			if !changed {
 				t.Fatal("a confirmed call must mark status changed")
 			}
-			if tt.want == "pause" && (!status.Paused || status.PausedPodUID != "pod-uid") {
+			if tt.want == testPauseAction && (!status.Paused || status.PausedPodUID != testPodUID) {
 				t.Fatalf("pause not recorded: %+v", status)
 			}
-			if tt.want == "resume" && (status.Paused || status.PausedPodUID != "") {
+			if tt.want == testResumeAction && (status.Paused || status.PausedPodUID != "") {
 				t.Fatalf("resume not recorded: %+v", status)
 			}
 		})
@@ -140,7 +140,7 @@ func TestActSkipsUnconfigured(t *testing.T) {
 			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080},
 		},
 	}
-	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.1"}}
+	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: testPodIP}}
 
 	tests := []struct {
 		name   string
@@ -181,8 +181,8 @@ func TestActFailureEmitsEvent(t *testing.T) {
 	status := &storagev1alpha1.StorageCheckpointPolicyStatus{}
 	changed := false
 	r.act(context.Background(), policy, status, corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: types.UID("pod-uid")},
-		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(testPodUID)},
+		Status:     corev1.PodStatus{PodIP: testPodIP},
 	}, predict.LevelWarning, &changed)
 
 	if len(events.messages) != 1 || !strings.Contains(events.messages[0], "PauseFailed") {
@@ -202,7 +202,7 @@ type flakyApp struct {
 func (f *flakyApp) Pause(ctx context.Context, ep appclient.Endpoint, id string) error {
 	f.pauseAttempts++
 	if f.pauseAttempts == 1 {
-		f.calls = append(f.calls, "pause "+ep.URL("pause")+" "+id)
+		f.calls = append(f.calls, "pause "+ep.URL(testPauseAction)+" "+id)
 		return errors.New("connection refused")
 	}
 	return f.fakeApp.Pause(ctx, ep, id)
@@ -212,12 +212,12 @@ func TestActRetriesFailedPause(t *testing.T) {
 	policy := &storagev1alpha1.StorageCheckpointPolicy{
 		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-1")},
 		Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: "/mayday"},
+			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: testBasePath},
 		},
 	}
 	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "app", UID: types.UID("pod-uid")},
-		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+		ObjectMeta: metav1.ObjectMeta{Name: testAppName, UID: types.UID(testPodUID)},
+		Status:     corev1.PodStatus{PodIP: testPodIP},
 	}
 	events := &stubEvents{}
 	app := &flakyApp{}
@@ -234,7 +234,7 @@ func TestActRetriesFailedPause(t *testing.T) {
 	// Second tick, same level: the retry succeeds and confirms the pause.
 	changed = false
 	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
-	if !status.Paused || status.PausedPodUID != "pod-uid" || !changed {
+	if !status.Paused || status.PausedPodUID != testPodUID || !changed {
 		t.Fatalf("retry must confirm the pause: %+v changed=%v", status, changed)
 	}
 	if len(app.calls) != 2 {

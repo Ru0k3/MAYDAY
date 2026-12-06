@@ -30,17 +30,17 @@ var algorithms = []Algorithm{
 	AlgorithmMedianSlope,
 }
 
-func series(base time.Time, step time.Duration, usage ...int64) []Sample {
+func series(base time.Time, usage ...int64) []Sample {
 	samples := make([]Sample, len(usage))
 	for i := range usage {
-		samples[i] = Sample{Time: base.Add(time.Duration(i) * step), UsedBytes: usage[i]}
+		samples[i] = Sample{Time: base.Add(time.Duration(i) * 10 * time.Second), UsedBytes: usage[i]}
 	}
 	return samples
 }
 
 func TestAlgorithmsAgreeWithTwoSamples(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	samples := series(base, 10*time.Second, 1*gib, 2*gib)
+	samples := series(base, 1*gib, 2*gib)
 
 	for _, alg := range algorithms {
 		got := EstimateWith(alg, samples, 10*gib, base.Add(10*time.Second), time.Minute)
@@ -55,7 +55,7 @@ func TestAlgorithmsAgreeWithTwoSamples(t *testing.T) {
 
 func TestAlgorithmsAgreeOnLinearGrowth(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	samples := series(base, 10*time.Second, 0, 100<<20, 200<<20, 300<<20, 400<<20, 500<<20)
+	samples := series(base, 0, 100<<20, 200<<20, 300<<20, 400<<20, 500<<20)
 	want := float64(100<<20) / 10
 
 	for _, alg := range algorithms {
@@ -69,7 +69,7 @@ func TestAlgorithmsAgreeOnLinearGrowth(t *testing.T) {
 func TestMedianSlopeRejectsOneOutlier(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	// True rate 10MiB/s; the middle sample is a one-off 50MiB jump.
-	samples := series(base, 10*time.Second,
+	samples := series(base,
 		0, 100<<20, 400<<20, 450<<20, 500<<20, 550<<20, 600<<20)
 
 	median := EstimateWith(AlgorithmMedianSlope, samples, 0, base, 0).VelocityBytesPerSec
@@ -86,7 +86,7 @@ func TestWindowIgnoresOlderHistory(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	// An old fast segment must not leak into a six-interval window.
 	usage := []int64{0, 500 << 20, 600 << 20, 700 << 20, 800 << 20, 900 << 20, 1000 << 20, 1100 << 20, 1200 << 20}
-	samples := series(base, 10*time.Second, usage...)
+	samples := series(base, usage...)
 
 	for _, alg := range []Algorithm{AlgorithmWindowAverage, AlgorithmRegression, AlgorithmEWMA, AlgorithmMedianSlope} {
 		got := EstimateWith(alg, samples, 10<<30, base.Add(time.Duration(len(usage)-1)*10*time.Second), time.Minute)
@@ -98,7 +98,7 @@ func TestWindowIgnoresOlderHistory(t *testing.T) {
 
 func TestEwmaWeightsNewestInterval(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	samples := series(base, 10*time.Second, 0, 0, 0, 100<<20)
+	samples := series(base, 0, 0, 0, 100<<20)
 	got := EstimateWith(AlgorithmEWMA, samples, 0, base, 0).VelocityBytesPerSec
 	// Slopes 0, 0, 10MiB/s: 0.4*10 after one non-zero interval.
 	want := ewmaAlpha * float64(100<<20) / 10
@@ -109,8 +109,8 @@ func TestEwmaWeightsNewestInterval(t *testing.T) {
 
 func TestAlgorithmsHandleFlatAndFalling(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	flat := series(base, 10*time.Second, 500<<20, 500<<20, 500<<20, 500<<20)
-	falling := series(base, 10*time.Second, 600<<20, 500<<20, 400<<20, 300<<20)
+	flat := series(base, 500<<20, 500<<20, 500<<20, 500<<20)
+	falling := series(base, 600<<20, 500<<20, 400<<20, 300<<20)
 
 	for _, alg := range algorithms {
 		for name, samples := range map[string][]Sample{"flat": flat, "falling": falling} {
@@ -128,7 +128,7 @@ func TestAlgorithmsHandleFlatAndFalling(t *testing.T) {
 func TestBurstSlopeKeepsLastInterval(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	// Flat, then an 80MiB jump in the last 10s.
-	samples := series(base, 10*time.Second, 0, 0, 0, 0, 0, 0, 80<<20)
+	samples := series(base, 0, 0, 0, 0, 0, 0, 80<<20)
 
 	smoothed := EstimateWith(AlgorithmRegression, samples, 0, base, 0).VelocityBytesPerSec
 	burst := burstSlope(smoothed, samples)
@@ -139,14 +139,14 @@ func TestBurstSlopeKeepsLastInterval(t *testing.T) {
 		t.Errorf("burst %v did not exceed smoothed %v", burst, smoothed)
 	}
 
-	if got := burstSlope(100, series(base, 10*time.Second, 0, 0)); got != 100 {
+	if got := burstSlope(100, series(base, 0, 0)); got != 100 {
 		t.Errorf("falling last interval must not lower the slope, got %v", got)
 	}
 }
 
 func BenchmarkEstimateAlgorithms(b *testing.B) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	samples := series(base, 10*time.Second, 0, 100<<20, 210<<20, 290<<20, 410<<20, 500<<20, 610<<20)
+	samples := series(base, 0, 100<<20, 210<<20, 290<<20, 410<<20, 500<<20, 610<<20)
 	now := base.Add(60 * time.Second)
 
 	for _, alg := range algorithms {

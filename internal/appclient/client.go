@@ -195,8 +195,8 @@ func (c *Client) post(ctx context.Context, ep Endpoint, action, incidentID strin
 }
 
 // postJSON encodes req, posts it to action, and decodes a 2xx response into out
-// when out is non-nil.
-func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action string, req any, out any) error {
+// when out is non-nil. A failed close is reported when nothing else failed.
+func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action string, req any, out any) (err error) {
 	var body bytes.Buffer
 	if err := json.NewEncoder(&body).Encode(req); err != nil {
 		return err
@@ -213,7 +213,11 @@ func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action 
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("%s: close response body: %w", url, cerr)
+		}
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -229,8 +233,9 @@ func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action 
 	return nil
 }
 
-// getJSON fetches url and decodes a 2xx response.
-func (c *Client) getJSON(ctx context.Context, url string, out any) error {
+// getJSON fetches url and decodes a 2xx response. A failed close is reported
+// when nothing else failed.
+func (c *Client) getJSON(ctx context.Context, url string, out any) (err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -239,7 +244,11 @@ func (c *Client) getJSON(ctx context.Context, url string, out any) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("%s: close response body: %w", url, cerr)
+		}
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, resp.Body)

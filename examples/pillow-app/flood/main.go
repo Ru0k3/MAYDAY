@@ -107,14 +107,12 @@ func main() {
 	queue := make(chan int)
 	var wg sync.WaitGroup
 	for w := 0; w < *concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for id := range queue {
 				do(client, *url, id, *attempts, b, c)
 				time.Sleep(*pace)
 			}
-		}()
+		})
 	}
 	start := time.Now()
 	for i := 0; i < *jobs; i++ {
@@ -145,7 +143,9 @@ func do(client *http.Client, url string, id, attempts int, b *budget, c *counter
 			resp, err = client.Do(req)
 		}
 		if err == nil {
-			resp.Body.Close()
+			if cerr := resp.Body.Close(); cerr != nil {
+				log.Printf("flood: %s close response body: %v", key, cerr)
+			}
 			switch resp.StatusCode {
 			case http.StatusOK:
 				c.add(1, 0, 0)
@@ -156,7 +156,7 @@ func do(client *http.Client, url string, id, attempts int, b *budget, c *counter
 					c.add(0, 1, 0)
 					return
 				}
-				wait = nextWait(wait, resp.Header.Get("Retry-After"), attempt)
+				wait = nextWait(resp.Header.Get("Retry-After"), attempt)
 			default:
 				log.Printf("flood: %s unexpected status %d", key, resp.StatusCode)
 				c.add(0, 1, 0)
@@ -168,7 +168,7 @@ func do(client *http.Client, url string, id, attempts int, b *budget, c *counter
 				c.add(0, 1, 0)
 				return
 			}
-			wait = nextWait(wait, "", attempt)
+			wait = nextWait("", attempt)
 		}
 		c.add(0, 0, 1)
 		time.Sleep(wait)
@@ -176,7 +176,7 @@ func do(client *http.Client, url string, id, attempts int, b *budget, c *counter
 }
 
 // nextWait is full-jitter exponential backoff, never shorter than Retry-After.
-func nextWait(prev time.Duration, retryAfter string, attempt int) time.Duration {
+func nextWait(retryAfter string, attempt int) time.Duration {
 	ceiling := time.Second << min(attempt-1, 5)
 	if seconds, err := strconv.Atoi(retryAfter); err == nil {
 		if honored := time.Duration(seconds) * time.Second; honored > ceiling {
