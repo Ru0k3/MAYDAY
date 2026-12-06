@@ -37,6 +37,35 @@ func TestRequiredTotal(t *testing.T) {
 	}
 }
 
+// TestUploadDurationFromMeasuredThroughput pins the Benchmark 2 measurement
+// (docs/BUILD-NOTES.md): about 8.9 ms per MiB, so a 1 GiB checkpoint takes
+// about 9.1s, close to the measured 9.16s.
+func TestUploadDurationFromMeasuredThroughput(t *testing.T) {
+	for _, tt := range []struct {
+		size int64
+		want time.Duration
+	}{
+		{0, 0},
+		{-1, 0},
+		{1 << 20, 8900 * time.Microsecond},  // 8.9 ms per MiB
+		{100 << 20, 890 * time.Millisecond}, // measured 1.04s for the full pipeline
+		{1 << 30, 9113*time.Millisecond + 600*time.Microsecond}, // measured 9.16s
+	} {
+		if got := UploadDuration(tt.size); got != tt.want {
+			t.Errorf("UploadDuration(%d) = %s, want %s", tt.size, got, tt.want)
+		}
+	}
+
+	cfg := WarningConfig{Required: Required{Pause: 5 * time.Second, Checkpoint: 10 * time.Second, Verify: 5 * time.Second, Cleanup: 10 * time.Second, Buffer: 10 * time.Second}, DecisionMargin: 10 * time.Second}
+	sized := cfg.ForSize(1 << 30)
+	if got := sized.Required.Upload; got != UploadDuration(1<<30) {
+		t.Errorf("ForSize upload = %s, want %s", got, UploadDuration(1<<30))
+	}
+	if cfg.Required.Upload != 0 {
+		t.Errorf("ForSize must not mutate the original config: upload = %s", cfg.Required.Upload)
+	}
+}
+
 func TestNextLevel(t *testing.T) {
 	cfg := WarningConfig{
 		Required:       Required{Buffer: 60 * time.Second}, // warning budget 70s

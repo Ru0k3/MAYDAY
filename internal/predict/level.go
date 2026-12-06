@@ -44,10 +44,38 @@ func (r Required) Total() time.Duration {
 	return r.Pause + r.Checkpoint + r.Upload + r.Verify + r.Cleanup + r.Buffer
 }
 
+// uploadMillisPerMiB is the measured checkpoint throughput from Benchmark 2
+// (docs/BUILD-NOTES.md): create, multipart upload, stat, full read-back and
+// re-hash take about 8.9 ms per MiB, linear in size, three runs on k3d
+// against SeaweedFS. The measurement covers create and read-back too, so
+// using it for Upload alone — with Checkpoint and Verify kept as separate
+// guesses — stays conservative.
+const uploadMillisPerMiB = 8.9
+
+// UploadDuration estimates the upload time for a checkpoint of sizeBytes
+// from measured throughput. The checkpoint taken at crisis time is about
+// the threshold size, so callers pass the threshold; that overestimates the
+// upload for a checkpoint taken earlier, which warns earlier, not later.
+func UploadDuration(sizeBytes int64) time.Duration {
+	if sizeBytes <= 0 {
+		return 0
+	}
+	return time.Duration(float64(sizeBytes) * uploadMillisPerMiB * float64(time.Millisecond) / float64(1<<20))
+}
+
 // WarningConfig is the time budget used by the Section 6 warning rule.
 type WarningConfig struct {
 	Required       Required
 	DecisionMargin time.Duration
+}
+
+// ForSize returns a copy of the config with Upload sized from measured
+// throughput for a checkpoint of sizeBytes. With no threshold (sizeBytes
+// <= 0) there is no TTE, so the budget never decides anything and Upload
+// stays zero.
+func (c WarningConfig) ForSize(sizeBytes int64) WarningConfig {
+	c.Required.Upload = UploadDuration(sizeBytes)
+	return c
 }
 
 // Risk is one risk path's current reading. Pod limit today; node pressure
@@ -133,7 +161,9 @@ func classify(risk Risk, cfg WarningConfig) Level {
 	case tte <= warning:
 		return LevelWarning
 	case tte <= 2*warning:
-		// shortcut: the Notice band is 2x the warning budget; tune it on traces.
+		// shortcut: the Notice band is 2x the warning budget. The step-10
+		// traces score Warning lead time, not the Notice band, so no trace
+		// evidence supports a different multiplier; 2x stays an untuned guess.
 		return LevelNotice
 	default:
 		return LevelNormal

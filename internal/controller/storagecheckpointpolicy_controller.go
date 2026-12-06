@@ -63,16 +63,22 @@ const (
 	recoverySettle = 30 * time.Second
 )
 
-// shortcut: phase timings are placeholders until steps 5-7 measure pause,
-// checkpoint, upload, verify and cleanup. T_required still needs a sum now.
+// warningConfig is the warning budget. Upload is measured: Benchmark 2
+// (docs/BUILD-NOTES.md) puts checkpoint create+upload+read-back at about
+// 8.9 ms/MiB, so the controller sizes Upload per reconcile from the
+// threshold (WarningConfig.ForSize) instead of a fixed guess. Pause,
+// Checkpoint, Verify, Cleanup, Buffer and the decision margin are still
+// guesses — pause and cleanup wall-clock times were never measured, and
+// create/verify were not timed separately from the combined run.
 var warningConfig = predict.WarningConfig{
 	Required: predict.Required{
 		Pause:      5 * time.Second,
 		Checkpoint: 10 * time.Second,
-		Upload:     30 * time.Second,
-		Verify:     5 * time.Second,
-		Cleanup:    10 * time.Second,
-		Buffer:     10 * time.Second,
+		// Upload is set per reconcile by ForSize; zero here means unset.
+		Upload:  0,
+		Verify:  5 * time.Second,
+		Cleanup: 10 * time.Second,
+		Buffer:  10 * time.Second,
 	},
 	DecisionMargin: 10 * time.Second,
 }
@@ -271,7 +277,7 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			ThresholdBytes:         threshold,
 			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
 			Quality:                estimate.Quality,
-		}, warningConfig)
+		}, warningConfig.ForSize(threshold))
 		nextLevel = holdIncompleteIntervention(oldLevel, nextLevel, status)
 		nextLevel, enteredRecovery := applyRecovery(oldLevel, nextLevel, status, now)
 		if enteredRecovery {

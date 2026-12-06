@@ -431,7 +431,10 @@ and 0 false. B is marginally cheaper and has a lower median on two traces, but
 its warning-time error is worse and it also misses the burst without the check.
 E costs 2.6x for no warning-time gain. A is kept as the baseline and B, D and E
 stay in `algorithms.go` for the replay harness; the harness and the five traces
-are checked in so the choice can be re-run.
+are checked in so the choice can be re-run. The replay keeps a frozen 70s
+budget (traceUpload 30s) so the benchmark stays comparable; the shipped
+controller sizes Upload per reconcile from the measured 8.9 ms/MiB
+(`predict.UploadDuration`, audit fix Dec 6).
 
 ## Status per build step
 
@@ -441,7 +444,7 @@ are checked in so the choice can be re-run.
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes. Superseded at step 10: the shipped estimator is C (least-squares over six intervals) plus the burst check. |
-| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Phase timings in `warningConfig` are placeholders until steps 5-7 measure them. |
+| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Upload in `warningConfig` is sized per reconcile from measured throughput (8.9 ms/MiB, Benchmark 2); Pause, Checkpoint, Verify, Cleanup, Buffer and the margin are still guesses — pause and cleanup wall-clock times were never measured (audit fix, Dec 6). |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
