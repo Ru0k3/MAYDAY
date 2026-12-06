@@ -121,8 +121,8 @@ type StorageCheckpointPolicyReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile samples the Policy's Pods, publishes the worst one to status, and
-// acts on phase changes: pause, then a verified checkpoint at Critical. Deletion
-// is not wired yet.
+// acts on phase changes: pause, then a verified checkpoint at Critical, then
+// cleanup of the verified generation before any resume.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
