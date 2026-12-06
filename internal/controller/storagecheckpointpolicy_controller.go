@@ -163,17 +163,24 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 		return ctrl.Result{}, err
 	}
 
-	r.sample(ctx, policy, pods.Items, interval)
+	measurementFailed := r.sample(ctx, policy, pods.Items, interval)
 	r.publishWorst(ctx, policy, pods.Items, interval)
 
-	return ctrl.Result{RequeueAfter: interval}, nil
+	// A dead node gets hammered at full poll rate otherwise; back off to
+	// three intervals so the warning events and the API load stay bounded.
+	requeue := interval
+	if measurementFailed {
+		requeue = 3 * interval
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // sample polls the Summary API once per node that has at least one Pod due,
-// then appends one sample per Pod. Node-level cost, not Pod-level.
-func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
+// then appends one sample per Pod. Node-level cost, not Pod-level. It
+// reports whether any node's read failed, so Reconcile can back off.
+func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) bool {
 	if r.Usage == nil {
-		return
+		return false
 	}
 	log := logf.FromContext(ctx)
 	now := time.Now()
@@ -189,11 +196,13 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 		dueByNode[pod.Spec.NodeName] = append(dueByNode[pod.Spec.NodeName], pod)
 	}
 
+	failed := false
 	for node, nodePods := range dueByNode {
 		usage, err := r.Usage.PodUsage(ctx, node)
 		if err != nil {
 			log.Error(err, "Could not read kubelet Summary API", "node", node)
 			r.event(policy, corev1.EventTypeWarning, "MeasurementFailed", fmt.Sprintf("node %s: %v", node, err))
+			failed = true
 			continue
 		}
 		for _, pod := range nodePods {
@@ -209,6 +218,7 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 	}
 
 	r.samples.prune(now.Add(-historyRetention))
+	return failed
 }
 
 // publishWorst writes the worst selected Pod and its least-squares estimate to

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -42,6 +43,13 @@ type stubUsage map[types.UID]measure.PodUsage
 
 func (s stubUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
 	return s, nil
+}
+
+// failingUsage stands in for a dead kubelet: every read fails.
+type failingUsage struct{ err error }
+
+func (f failingUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
+	return nil, f.err
 }
 
 // stubEvents records emitted events so tests can assert on them.
@@ -241,6 +249,19 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "empty-selector", Namespace: namespace}, updated)).To(Succeed())
 		Expect(updated.Status.ObservedPod).To(BeEmpty())
 		Expect(events.messages).To(ContainElement(ContainSubstring("InvalidSelector")))
+	})
+
+	It("backs off when every node read fails", func() {
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			Usage:    failingUsage{err: errors.New("kubelet down")},
+		}
+		// The fixture Policy has no pollInterval, so the default 10s applies.
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(3 * 10 * time.Second))
 	})
 
 	It("publishes the least-squares velocity and TTE for the worst Pod", func() {
