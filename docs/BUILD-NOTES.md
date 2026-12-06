@@ -156,8 +156,11 @@ pointed at a dead IP.
   not in a sidecar. Section 10.5 recommends the sidecar and Section 16.2 keeps
   placement open, so this is a recorded choice, not a settled answer. The app owns
   the single root it writes (`-dir`); the controller never widens it. `spec.cleanupRoots`
-  is not enforced by the controller yet because manifest paths are app-relative and
-  the app is the only executor; the root mapping belongs with the sidecar decision.
+  is enforced by the app, not the controller: manifest paths are app-relative while
+  the roots are absolute, and only the app knows its own directory, so the controller
+  sends the roots in the cleanup request and the app refuses candidates that resolve
+  outside them (audit fix, Dec 6). An app that ignores the roots is not bounded by
+  the controller; the root mapping belongs with the sidecar decision.
 - Contract spelling follows the guide: `GET /mayday/cleanupcandidates?generation=N`
   and `POST /mayday/cleanup`. The app classifies every file the verified checkpoint
   captured: `hard-linked`, `changed-since-checkpoint`, or `completed-output`. Only

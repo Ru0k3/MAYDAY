@@ -206,6 +206,10 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 		if err != nil || !info.Mode().IsRegular() || hardLinked(info) {
 			continue
 		}
+		if !underRoots(req.Roots, a.dir, name) {
+			record(name, info.Size(), inode(info), "skipped-outside-roots")
+			continue
+		}
 		if inode(info) != rec.inode || info.Size() != rec.size || !info.ModTime().Equal(rec.modTime) {
 			record(name, info.Size(), inode(info), "skipped-changed")
 			continue
@@ -260,6 +264,28 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (appclient.CleanupResult,
 	log.Printf("cleanup %s: candidates=%d unlinked=%d held=%d reclaimed=%d",
 		req.Lease.ID, result.CandidateBytes, result.UnlinkedBytes, result.HeldOpenBytes, result.ReclaimedBytes)
 	return result, nil
+}
+
+// underRoots reports whether the app-relative candidate resolves inside one
+// of the Policy's cleanup roots. Only the app can do this check: the
+// controller sees app-relative paths, while the roots are absolute and only
+// the app knows its own directory. An empty root list means the Policy sets
+// no bound, so everything the app offers is allowed.
+func underRoots(roots []string, dir, name string) bool {
+	if len(roots) == 0 {
+		return true
+	}
+	resolved := filepath.Join(dir, name)
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		clean := filepath.Clean(root)
+		if resolved == clean || strings.HasPrefix(resolved, clean+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // heldOpenBytes counts bytes whose name is gone but a process still holds the

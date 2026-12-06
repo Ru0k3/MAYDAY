@@ -173,3 +173,38 @@ func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
 		t.Fatal("path traversal removed a file outside the root")
 	}
 }
+
+func TestCleanupEnforcesCleanupRoots(t *testing.T) {
+	// Roots that contain the app dir: the candidate is deleted.
+	a, gen := newCleanupApp(t, map[string]string{"a.jpg": "aaaa"})
+	manifest, _ := a.candidates(gen)
+	result, err := a.runCleanup(appclient.CleanupRequest{
+		Lease:      appclient.CleanupLease{ID: "lease-1", ExpiresAt: time.Now().Add(time.Minute), Generation: gen},
+		Candidates: manifest.Candidates,
+		Roots:      []string{a.dir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ReclaimedBytes != 4 {
+		t.Fatalf("reclaimed = %d, want 4", result.ReclaimedBytes)
+	}
+
+	// Roots that do not contain the app dir: the candidate is skipped.
+	b, gen2 := newCleanupApp(t, map[string]string{"a.jpg": "aaaa"})
+	manifest2, _ := b.candidates(gen2)
+	result, err = b.runCleanup(appclient.CleanupRequest{
+		Lease:      appclient.CleanupLease{ID: "lease-2", ExpiresAt: time.Now().Add(time.Minute), Generation: gen2},
+		Candidates: manifest2.Candidates,
+		Roots:      []string{filepath.Join(b.dir, "other")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ReclaimedBytes != 0 {
+		t.Fatalf("reclaimed = %d, want 0: outside the roots", result.ReclaimedBytes)
+	}
+	if _, err := os.Stat(filepath.Join(b.dir, "a.jpg")); err != nil {
+		t.Fatal("file outside the roots was removed")
+	}
+}

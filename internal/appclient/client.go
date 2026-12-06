@@ -137,6 +137,11 @@ type CleanupRequest struct {
 	IncidentID string             `json:"incidentId"`
 	Lease      CleanupLease       `json:"lease"`
 	Candidates []CleanupCandidate `json:"candidates"`
+	// Roots are the Policy's cleanup roots, for the app to enforce. The
+	// controller only sees app-relative candidate paths, while the roots
+	// are absolute and only the app knows its own directory, so the
+	// controller cannot decide membership itself.
+	Roots []string `json:"roots,omitempty"`
 }
 
 // CleanupResult is the four-number reclamation report (Section 10.6).

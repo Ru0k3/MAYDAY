@@ -65,6 +65,7 @@ func cleanupFixture() (*storagev1alpha1.StorageCheckpointPolicy, corev1.Pod, *st
 
 func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	policy, pod, status := cleanupFixture()
+	policy.Spec.CleanupRoots = []string{"/tmp/processed", "/tmp/cache"}
 	app := &cleanupApp{
 		manifest: appclient.CleanupManifest{Generation: 1, Candidates: []appclient.CleanupCandidate{
 			{CleanupID: "a", WorkloadID: "pod-uid", Path: "keep.jpg", Generation: 1, Approved: true, SizeBytes: 100},
@@ -84,6 +85,9 @@ func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	sent := app.sent[0]
 	if len(sent.Candidates) != 1 || sent.Candidates[0].Path != "keep.jpg" {
 		t.Fatalf("sent candidates = %+v, want only keep.jpg", sent.Candidates)
+	}
+	if len(sent.Roots) != 2 || sent.Roots[0] != "/tmp/processed" || sent.Roots[1] != "/tmp/cache" {
+		t.Fatalf("sent roots = %v, want the Policy cleanupRoots", sent.Roots)
 	}
 	if sent.Lease.Generation != 1 || sent.Lease.ID == "" || sent.Lease.ExpiresAt.IsZero() {
 		t.Fatalf("lease must carry an id, an expiry and generation 1: %+v", sent.Lease)

@@ -499,6 +499,11 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		IncidentID: fmt.Sprintf("%s/cleanup/%d", policy.UID, gen),
 		Lease:      lease,
 		Candidates: approved,
+		// The roots ride along for the app to enforce: the controller only
+		// sees app-relative paths, while the roots are absolute and only
+		// the app knows its own directory. An app that ignores Roots is
+		// not bounded by the controller (docs/BUILD-NOTES.md, step 7).
+		Roots: policy.Spec.CleanupRoots,
 	})
 	if err != nil {
 		r.cleanupFailed(policy, status, gen, err)
