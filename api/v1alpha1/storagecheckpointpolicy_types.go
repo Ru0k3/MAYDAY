@@ -73,6 +73,19 @@ type StorageCheckpointPolicyStatus struct {
 	// +kubebuilder:validation:Enum=Normal;Notice;Warning;Critical;Recovery
 	Phase string `json:"phase,omitempty"`
 
+	// Paused is true once the app confirmed a pause, false once it confirmed
+	// a resume. It is the durable record of the last confirmed pause state:
+	// a failed pause leaves it false, so the next reconcile retries instead
+	// of assuming the app is paused.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+
+	// PausedPodUID is the Pod the pause confirmation belongs to. A pause is
+	// confirmed per Pod: a replacement Pod with the same name is not treated
+	// as paused.
+	// +optional
+	PausedPodUID string `json:"pausedPodUID,omitempty"`
+
 	// RecoveryStartedAt is when Recovery began after verified reclamation.
 	// +optional
 	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`

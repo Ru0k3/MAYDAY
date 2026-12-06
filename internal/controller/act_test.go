@@ -70,36 +70,47 @@ func TestActOnTransitions(t *testing.T) {
 		},
 	}
 	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "app"},
+		ObjectMeta: metav1.ObjectMeta{Name: "app", UID: types.UID("pod-uid")},
 		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
 	}
 
 	tests := []struct {
-		name string
-		from predict.Level
-		to   predict.Level
-		want string
+		name   string
+		paused bool
+		uid    string
+		level  predict.Level
+		want   string
 	}{
-		{"enters warning", predict.LevelNormal, predict.LevelWarning, "pause"},
-		{"skips to critical", predict.LevelNotice, predict.LevelCritical, "pause"},
-		{"already paused at critical", predict.LevelWarning, predict.LevelCritical, ""},
-		{"stays paused through notice", predict.LevelWarning, predict.LevelNotice, ""},
-		{"resumes at normal", predict.LevelCritical, predict.LevelNormal, "resume"},
-		{"notice does not pause", predict.LevelNotice, predict.LevelNormal, ""},
-		{"normal does not act", predict.LevelNormal, predict.LevelNormal, ""},
-		{"recovery resumes the ramp", predict.LevelCritical, predict.LevelRecovery, "resume"},
-		{"recovery re-pauses on new risk", predict.LevelRecovery, predict.LevelCritical, "pause"},
+		{"enters warning", false, "", predict.LevelWarning, "pause"},
+		{"skips to critical", false, "", predict.LevelCritical, "pause"},
+		{"already paused at critical", true, "pod-uid", predict.LevelCritical, ""},
+		{"stays paused through notice", true, "pod-uid", predict.LevelNotice, ""},
+		{"resumes at normal", true, "pod-uid", predict.LevelNormal, "resume"},
+		{"notice does not pause", false, "", predict.LevelNormal, ""},
+		{"normal does not act", false, "", predict.LevelNormal, ""},
+		{"recovery resumes the ramp", true, "pod-uid", predict.LevelRecovery, "resume"},
+		{"recovery re-pauses on new risk", false, "", predict.LevelCritical, "pause"},
+		{"pause confirmed for another Pod is not this Pod", true, "other-uid", predict.LevelWarning, "pause"},
+		{"notice for another Pod does not hold the pause", true, "other-uid", predict.LevelNotice, ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			app := &fakeApp{}
 			r := &StorageCheckpointPolicyReconciler{App: app}
-			r.act(context.Background(), policy, pod, tt.from, tt.to)
+			status := &storagev1alpha1.StorageCheckpointPolicyStatus{Paused: tt.paused, PausedPodUID: tt.uid}
+			changed := false
+			r.act(context.Background(), policy, status, pod, tt.level, &changed)
 
 			if tt.want == "" {
 				if len(app.calls) != 0 {
 					t.Fatalf("unexpected calls: %v", app.calls)
+				}
+				if status.Paused != tt.paused || status.PausedPodUID != tt.uid {
+					t.Fatalf("status changed without a call: %+v", status)
+				}
+				if changed {
+					t.Fatal("changed must stay false without a call")
 				}
 				return
 			}
@@ -108,6 +119,15 @@ func TestActOnTransitions(t *testing.T) {
 			}
 			if !strings.HasPrefix(app.calls[0], tt.want+" http://10.0.0.1:8080/mayday/") {
 				t.Errorf("call = %q, want %s to the Pod endpoint", app.calls[0], tt.want)
+			}
+			if !changed {
+				t.Fatal("a confirmed call must mark status changed")
+			}
+			if tt.want == "pause" && (!status.Paused || status.PausedPodUID != "pod-uid") {
+				t.Fatalf("pause not recorded: %+v", status)
+			}
+			if tt.want == "resume" && (status.Paused || status.PausedPodUID != "") {
+				t.Fatalf("resume not recorded: %+v", status)
 			}
 		})
 	}
@@ -139,7 +159,12 @@ func TestActSkipsUnconfigured(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &StorageCheckpointPolicyReconciler{App: tt.app}
-			r.act(context.Background(), tt.policy, tt.pod, predict.LevelNormal, predict.LevelWarning)
+			status := &storagev1alpha1.StorageCheckpointPolicyStatus{}
+			changed := false
+			r.act(context.Background(), tt.policy, status, tt.pod, predict.LevelWarning, &changed)
+			if changed {
+				t.Fatal("a skipped call must not mark status changed")
+			}
 		})
 	}
 }
@@ -153,9 +178,77 @@ func TestActFailureEmitsEvent(t *testing.T) {
 	}
 	events := &stubEvents{}
 	r := &StorageCheckpointPolicyReconciler{App: &fakeApp{err: errors.New("connection refused")}, Recorder: events}
-	r.act(context.Background(), policy, corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.1"}}, predict.LevelNormal, predict.LevelWarning)
+	status := &storagev1alpha1.StorageCheckpointPolicyStatus{}
+	changed := false
+	r.act(context.Background(), policy, status, corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID("pod-uid")},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}, predict.LevelWarning, &changed)
 
 	if len(events.messages) != 1 || !strings.Contains(events.messages[0], "PauseFailed") {
 		t.Fatalf("events = %v, want one PauseFailed", events.messages)
+	}
+	if status.Paused || status.PausedPodUID != "" || changed {
+		t.Fatalf("failed pause must not confirm: %+v changed=%v", status, changed)
+	}
+}
+
+// flakyApp fails its first pause, then succeeds: the retry path.
+type flakyApp struct {
+	fakeApp
+	pauseAttempts int
+}
+
+func (f *flakyApp) Pause(ctx context.Context, ep appclient.Endpoint, id string) error {
+	f.pauseAttempts++
+	if f.pauseAttempts == 1 {
+		f.calls = append(f.calls, "pause "+ep.URL("pause")+" "+id)
+		return errors.New("connection refused")
+	}
+	return f.fakeApp.Pause(ctx, ep, id)
+}
+
+func TestActRetriesFailedPause(t *testing.T) {
+	policy := &storagev1alpha1.StorageCheckpointPolicy{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-1")},
+		Spec: storagev1alpha1.StorageCheckpointPolicySpec{
+			AppEndpoint: storagev1alpha1.AppEndpoint{Port: 8080, BasePath: "/mayday"},
+		},
+	}
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", UID: types.UID("pod-uid")},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	events := &stubEvents{}
+	app := &flakyApp{}
+	r := &StorageCheckpointPolicyReconciler{App: app, Recorder: events}
+	status := &storagev1alpha1.StorageCheckpointPolicyStatus{}
+
+	// First tick: the pause fails, nothing is confirmed, PauseFailed fires.
+	changed := false
+	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
+	if status.Paused || status.PausedPodUID != "" || changed {
+		t.Fatalf("failed pause must not confirm: %+v changed=%v", status, changed)
+	}
+
+	// Second tick, same level: the retry succeeds and confirms the pause.
+	changed = false
+	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
+	if !status.Paused || status.PausedPodUID != "pod-uid" || !changed {
+		t.Fatalf("retry must confirm the pause: %+v changed=%v", status, changed)
+	}
+	if len(app.calls) != 2 {
+		t.Fatalf("pause calls = %d, want 2 (failed attempt plus retry)", len(app.calls))
+	}
+	if len(events.messages) != 2 ||
+		!strings.Contains(events.messages[0], "PauseFailed") ||
+		!strings.Contains(events.messages[1], "Paused") {
+		t.Fatalf("events = %v, want PauseFailed then Paused", events.messages)
+	}
+
+	// Third tick: confirmed, so no further call.
+	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
+	if len(app.calls) != 2 {
+		t.Fatalf("pause calls = %d after confirmation, want 2", len(app.calls))
 	}
 }

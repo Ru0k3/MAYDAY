@@ -286,7 +286,6 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 				if beginNewGeneration(status, nextLevel) {
 					changed = true
 				}
-				r.act(ctx, policy, worst, oldLevel, nextLevel)
 				eventType := corev1.EventTypeNormal
 				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
 					eventType = corev1.EventTypeWarning
@@ -295,6 +294,9 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 					fmt.Sprintf("phase changed from %s to %s", oldLevel, nextLevel))
 			}
 		}
+		// Pause/resume runs every tick, not just on transitions: a failed
+		// call retries on the next poll until the app confirms.
+		r.act(ctx, policy, status, worst, nextLevel, &changed)
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
@@ -568,14 +570,22 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 	*changed = true
 }
 
-// act pauses or resumes the worst Pod on a phase change. Pause starts at
-// Warning; once paused it holds through Notice. Recovery resumes the app so its
-// own ramp can run, and a new risk pauses it again (Section 8.4).
+// act drives the app's pause state toward what the current level needs.
+// Pause starts at Warning; once paused it holds through Notice. Recovery
+// resumes the app so its own ramp can run, and a new risk pauses it again
+// (Section 8.4).
 //
-// shortcut: only the worst Pod is acted on, and a failed call is not retried
-// until the next transition. Multi-Pod action tracking arrives with the
-// checkpoint/cleanup work in steps 7-8.
-func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.Pod, from, to predict.Level) {
+// act runs on every reconcile, not just on phase transitions. status.Paused
+// and status.PausedPodUID are the durable record of the last confirmed
+// pause, scoped to the Pod that confirmed it, so a failed call is retried
+// on the next tick — the normal poll interval is the backoff — instead of
+// being forgotten until the next transition.
+//
+// shortcut: only the worst Pod is acted on, and only it is resumed. A
+// paused Pod that stops being the worst keeps its pause until it is the
+// worst Pod again; per-Pod action tracking needs per-Pod status, which v0.1
+// does not have.
+func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
@@ -585,29 +595,37 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 		BasePath: policy.Spec.AppEndpoint.BasePath,
 	}
 
-	wasPaused := from == predict.LevelWarning || from == predict.LevelCritical
-	paused := to == predict.LevelWarning || to == predict.LevelCritical ||
-		(wasPaused && to == predict.LevelNotice)
+	confirmed := status.Paused && status.PausedPodUID == string(pod.UID)
+	wantPaused := level == predict.LevelWarning || level == predict.LevelCritical ||
+		(confirmed && level == predict.LevelNotice)
+	if wantPaused == confirmed {
+		return
+	}
 
-	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, to, time.Now().UnixNano())
-	switch {
-	case paused && !wasPaused:
+	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, level, time.Now().UnixNano())
+	if wantPaused {
 		if err := r.App.Pause(ctx, ep, incidentID); err != nil {
 			r.event(policy, corev1.EventTypeWarning, "PauseFailed",
 				fmt.Sprintf("could not pause %s: %v", pod.Name, err))
 			return
 		}
+		status.Paused = true
+		status.PausedPodUID = string(pod.UID)
+		*changed = true
 		r.event(policy, corev1.EventTypeNormal, "Paused",
 			fmt.Sprintf("paused %s for incident %s", pod.Name, incidentID))
-	case !paused && wasPaused:
-		if err := r.App.Resume(ctx, ep, incidentID); err != nil {
-			r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
-				fmt.Sprintf("could not resume %s: %v", pod.Name, err))
-			return
-		}
-		r.event(policy, corev1.EventTypeNormal, "Resumed",
-			fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
+		return
 	}
+	if err := r.App.Resume(ctx, ep, incidentID); err != nil {
+		r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
+			fmt.Sprintf("could not resume %s: %v", pod.Name, err))
+		return
+	}
+	status.Paused = false
+	status.PausedPodUID = ""
+	*changed = true
+	r.event(policy, corev1.EventTypeNormal, "Resumed",
+		fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
 }
 
 // beginNewGeneration rotates the checkpoint generation when a new crisis

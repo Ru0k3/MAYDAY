@@ -308,6 +308,19 @@ spec:
                   ObservedPod.
                 format: int64
                 type: integer
+              paused:
+                description: |-
+                  Paused is true once the app confirmed a pause, false once it confirmed
+                  a resume. It is the durable record of the last confirmed pause state:
+                  a failed pause leaves it false, so the next reconcile retries instead
+                  of assuming the app is paused.
+                type: boolean
+              pausedPodUID:
+                description: |-
+                  PausedPodUID is the Pod the pause confirmation belongs to. A pause is
+                  confirmed per Pod: a replacement Pod with the same name is not treated
+                  as paused.
+                type: string
               phase:
                 description: 'Phase is the current workflow state: Normal|Notice|Warning|Critical|Recovery.'
                 enum:
