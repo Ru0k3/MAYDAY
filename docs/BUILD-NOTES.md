@@ -455,3 +455,12 @@ controller sizes Upload per reconcile from the measured 8.9 ms/MiB
 | 9. Packaging + overhead | done: Helm chart at `charts/mayday` (CRD, Section 5.3 RBAC, one Deployment), `docs/INSTALL.md`, fresh-cluster install/uninstall verified. Benchmark 4: 1.6-1.7m CPU, 18-19Mi working set, ~41 API requests/min flat from 1 to 3 Pods on one node, against a 50m/64Mi request budget. |
 | 10. Algorithm selection | done: five estimators replayed over the five recorded traces at the 10s poll; C (least-squares over six intervals) plus the last-interval burst check ships as `predict.Estimate`. Benchmarks 1 and 3 reported above; traces and the replay harness are checked in. |
 
+## End-to-end tests
+
+`test/e2e` runs against a dedicated kind cluster and needs the internet: it
+creates a `curl-metrics` Pod from `curlimages/curl:latest` to probe the
+metrics endpoint, and the image is pulled from the public registry. On a host
+without internet (this lab included) the e2e suite cannot run as written;
+import the image into the cluster first (`kind load docker-image` or the
+k3d equivalent) instead of swapping the image without evidence.
+
