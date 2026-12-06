@@ -81,6 +81,7 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 
 	velocity, ok := slope(alg, used)
 	if !ok {
+		est.ProjectedUsageBytes = samples[len(samples)-1].UsedBytes
 		return est
 	}
 	if burst {
@@ -88,22 +89,48 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 	}
 	est.VelocityBytesPerSec = velocity
 
+	last := samples[len(samples)-1]
+	// No projection without a trustworthy reading: stale data keeps the last
+	// reading as the projected usage, and the level logic holds the level.
+	est.ProjectedUsageBytes = last.UsedBytes
+
 	// A future kubelet timestamp is not stale.
-	if age := now.Sub(samples[len(samples)-1].Time); maxAge > 0 && age > maxAge {
+	if age := now.Sub(last.Time); maxAge > 0 && age > maxAge {
 		est.Quality = QualityStale
 		return est
 	}
-	return withTTE(est, samples, thresholdBytes)
+	est.ProjectedUsageBytes = project(velocity, last, now)
+	return withTTE(est, thresholdBytes)
 }
 
-// withTTE applies the Section 6.3 threshold rules to the current usage. The
-// caller has already set velocity and quality.
-func withTTE(est Result, samples []Sample, thresholdBytes int64) Result {
+// project carries the last reading forward to now at the measured velocity,
+// so a level decision uses where the Pod is now instead of where the sensor
+// last saw it. The kubelet refreshes filesystem stats about every 90s, so
+// without this the decision would use a reading up to 90s old. Flat,
+// falling, or future readings project to the reading itself.
+func project(velocity float64, last Sample, now time.Time) int64 {
+	if velocity <= 0 {
+		return last.UsedBytes
+	}
+	age := now.Sub(last.Time).Seconds()
+	if age <= 0 {
+		return last.UsedBytes
+	}
+	projected := int64(float64(last.UsedBytes) + velocity*age)
+	if projected < last.UsedBytes {
+		return last.UsedBytes
+	}
+	return projected
+}
+
+// withTTE applies the Section 6.3 threshold rules to the projected usage.
+// The caller has already set velocity, quality, and ProjectedUsageBytes.
+func withTTE(est Result, thresholdBytes int64) Result {
 	if thresholdBytes <= 0 {
 		return est
 	}
 	est.Quality = QualityOK
-	used := samples[len(samples)-1].UsedBytes
+	used := est.ProjectedUsageBytes
 	switch {
 	case used >= thresholdBytes:
 		tte := 0.0

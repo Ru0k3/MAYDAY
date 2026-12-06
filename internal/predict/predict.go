@@ -43,4 +43,10 @@ type Result struct {
 	Quality                string
 	SampleCount            int
 	WindowSeconds          float64
+	// ProjectedUsageBytes is the usage carried forward to the estimate time:
+	// the last reading plus velocity times the reading's age, when the Pod is
+	// still growing. It equals the last reading when the usage is flat,
+	// falling, fresh, or too stale to project, so callers can use it
+	// unconditionally.
+	ProjectedUsageBytes int64
 }

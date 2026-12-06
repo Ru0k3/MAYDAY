@@ -330,7 +330,13 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.ObservedUsageBytes).To(Equal(int64(900)))
 		Expect(updated.Status.VelocityBytesPerSec).To(BeNumerically("~", 10, 1e-6))
 		Expect(updated.Status.TimeToEvictionSeconds).NotTo(BeNil())
-		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically("~", 10, 1e-6))
+		// The TTE is computed from the projected usage, not the last reading:
+		// the last sample is stamped at the start of this second and the
+		// reconcile runs up to 2s later, so the projection shortens the 10s
+		// reading-based TTE by the sub-2s age. It can only shorten it, never
+		// lengthen it, while the Pod is still growing.
+		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically(">", 8))
+		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically("<=", 10))
 		Expect(updated.Status.EstimateQuality).To(Equal("ok"))
 		Expect(updated.Status.SampleCount).To(Equal(2))
 		Expect(updated.Status.MeasurementTime).NotTo(BeNil())

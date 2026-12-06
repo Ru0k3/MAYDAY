@@ -242,6 +242,40 @@ leader election and exited, and the restarted manager's duplicate cleanup call r
 the app's replay cache (0.66ms). That run is excluded; it is why the benchmark
 manager ran with leader election off.
 
+### Dead reckoning on the 90s sensor (fix/dead-reckoning)
+
+The stale limit was three missed polls (`3 * interval`, 33s at an 11s poll),
+but the sensor itself refreshes only about every 90s, so most readings were
+wrongly called stale, the level froze between refreshes, and the TTE was
+computed from a reading up to 90s old. Two controller-side changes, no Pod
+overhead (no new Pod calls, no sidecar, no app-contract change):
+
+- Dead reckoning (`internal/predict`): `Result.ProjectedUsageBytes` carries
+  the last reading forward to now at the measured velocity
+  (`last + velocity * age`, only when growing and the reading is not from
+  the future). `withTTE` and the `Risk.UsageBytes` in `publishWorst` use
+  the projected value; `status.ObservedUsageBytes` still reports the last
+  reading, because the projection is a decision input, not a measurement.
+- Stale limit matched to the sensor (`internal/controller`):
+  `sensorRefreshSeconds = 90`, and the `Estimate` call passes
+  `maxAge = sensorRefresh + 2 * interval` (~112s at an 11s poll). `worstPod`
+  keeps `3 * interval`: it checks `Fetched` (controller time, advances
+  every poll), so the 90s kubelet lag does not apply there.
+
+Known limits: this narrows the blind spot in the *decision*, not in the
+*sensor* — the reading still jumps every ~90s, and the projection is an
+estimate. If the Pod's real fill rate spikes between readings, the
+projection underestimates; the burst check and the next refresh correct it,
+but there is no guarantee for a Pod that fills in under ~90s. The 90s
+refresh is measured on k3d/k3s: if the cluster changes, re-measure the
+fs-stats `time` steps and update `sensorRefreshSeconds`.
+
+Live re-run still to do (same calibration as the timing runs above: 1Gi
+limit, 5s poll, 580MiB prefill, one 36MiB upload): Warning must fire on a
+poll where the reading is still below the Warning band but the projection
+crosses it. Record the phase-change event times from `eventTime` here when
+that run lands.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default

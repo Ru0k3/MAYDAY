@@ -63,6 +63,14 @@ const (
 	recoverySettle = 30 * time.Second
 )
 
+// sensorRefreshSeconds is how often the kubelet refreshes filesystem stats:
+// about 90s on k3d (measured, see docs/BUILD-NOTES.md). Housekeeping runs
+// every 10s, but the disk numbers travel a slower path and the Summary API
+// serves cached values, so a reading younger than one refresh cycle is
+// current for this sensor, not stale. Re-measure the fs-stats time steps if
+// the cluster changes; this is a measured value, not a law of Kubernetes.
+const sensorRefreshSeconds = 90
+
 // warningConfig is the warning budget. Upload is measured: Benchmark 2
 // (docs/BUILD-NOTES.md) puts checkpoint create+upload+read-back at about
 // 8.9 ms/MiB, so the controller sizes Upload per reconcile from the
@@ -262,8 +270,16 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
 		}
 		threshold := thresholdBytes(policy, worst)
-		// Three missed polls make the newest sample stale, not fresh.
-		estimate := predict.Estimate(samples, threshold, now, 3*interval)
+		// A reading is stale only when it is older than one sensor refresh
+		// plus two polls. Three missed polls wrongly called most readings
+		// stale on a 90s sensor, freezing the level between refreshes.
+		estimate := predict.Estimate(samples, threshold, now, time.Duration(sensorRefreshSeconds)*time.Second+2*interval)
+		if estimate.ProjectedUsageBytes != usedBytes {
+			log.V(1).Info("Projected Pod storage forward to now",
+				"pod", worst.Name, "projectedBytes", estimate.ProjectedUsageBytes,
+				"readingBytes", usedBytes, "age", now.Sub(window[len(window)-1].Time),
+				"velocityBytesPerSec", estimate.VelocityBytesPerSec)
+		}
 
 		if status.VelocityBytesPerSec != estimate.VelocityBytesPerSec {
 			status.VelocityBytesPerSec = estimate.VelocityBytesPerSec
@@ -299,7 +315,12 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			oldLevel = predict.LevelNormal
 		}
 		nextLevel := predict.NextLevel(oldLevel, predict.Risk{
-			UsageBytes:             usedBytes,
+			// The level decides on the projected usage, not the last reading:
+			// the reading can be ~90s old, and the projected value is where
+			// the Pod is now. status.ObservedUsageBytes above keeps the
+			// reading itself; the projection is a decision input, not a
+			// measurement.
+			UsageBytes:             estimate.ProjectedUsageBytes,
 			ThresholdBytes:         threshold,
 			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
 			Quality:                estimate.Quality,
