@@ -764,16 +764,28 @@ func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod, maxAge t
 	return worst, worstUsed, found
 }
 
-// podEphemeralLimit sums container limits: a Pod's ephemeral-storage budget is
-// shared by all of its containers.
+// podEphemeralLimit is the Pod's effective ephemeral-storage budget: the
+// larger of the app containers' summed limits and the single largest init
+// container limit. Kubernetes runs init containers one at a time, so
+// summing them overstates the budget.
 func podEphemeralLimit(pod corev1.Pod) int64 {
-	var total int64
-	for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+	var appTotal, maxInit int64
+	for _, c := range pod.Spec.Containers {
 		if limit, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
-			total += limit.Value()
+			appTotal += limit.Value()
 		}
 	}
-	return total
+	for _, c := range pod.Spec.InitContainers {
+		if limit, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
+			if v := limit.Value(); v > maxInit {
+				maxInit = v
+			}
+		}
+	}
+	if maxInit > appTotal {
+		return maxInit
+	}
+	return appTotal
 }
 
 func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.StorageCheckpointPolicy, eventType, reason, message string) {
