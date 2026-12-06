@@ -324,7 +324,9 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
 	} else {
 		// The selected Pods are gone or have no sample: stale estimates must not
-		// keep looking healthy.
+		// keep looking healthy, and the incident ends with the Pod — a
+		// replacement Pod starts a fresh incident, not the old one's
+		// checkpoint, cleanup or pause state.
 		clear := status.ObservedPod != "" ||
 			status.ObservedUsageBytes != 0 ||
 			status.VelocityBytesPerSec != 0 ||
@@ -332,7 +334,17 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.SampleCount != 0 ||
 			status.MeasurementTime != nil ||
 			status.WindowSeconds != 0 ||
-			status.Phase != string(predict.LevelNormal)
+			status.Phase != string(predict.LevelNormal) ||
+			status.Paused || status.PausedPodUID != "" ||
+			status.RecoveryStartedAt != nil ||
+			status.CheckpointGeneration != 0 || status.CheckpointState != "" ||
+			status.CheckpointLevel != "" || status.CheckpointSizeBytes != 0 ||
+			status.CheckpointAttempts != 0 || status.CheckpointError != "" ||
+			status.LastCheckpointGeneration != 0 ||
+			status.CleanupState != "" || status.CleanupAttempts != 0 ||
+			status.CleanupError != "" || status.LastCleanupGeneration != 0 ||
+			status.CleanupUsageBeforeBytes != 0 || status.CleanupMeasured ||
+			status.LastCleanupReport != nil
 		if clear {
 			status.ObservedPod = ""
 			status.ObservedUsageBytes = 0
@@ -342,6 +354,23 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			status.MeasurementTime = nil
 			status.WindowSeconds = 0
 			status.Phase = string(predict.LevelNormal)
+			status.Paused = false
+			status.PausedPodUID = ""
+			status.RecoveryStartedAt = nil
+			status.CheckpointGeneration = 0
+			status.CheckpointState = ""
+			status.CheckpointLevel = ""
+			status.CheckpointSizeBytes = 0
+			status.CheckpointAttempts = 0
+			status.CheckpointError = ""
+			status.LastCheckpointGeneration = 0
+			status.CleanupState = ""
+			status.CleanupAttempts = 0
+			status.CleanupError = ""
+			status.LastCleanupGeneration = 0
+			status.CleanupUsageBeforeBytes = 0
+			status.CleanupMeasured = false
+			status.LastCleanupReport = nil
 			changed = true
 		}
 		if status.EstimateQuality != estimateInsufficient {

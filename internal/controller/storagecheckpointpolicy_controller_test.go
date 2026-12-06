@@ -193,6 +193,31 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 
+		// Seed an in-progress incident: a paused Pod with a checkpoint and
+		// a cleanup in flight. The next reconcile must clear all of it.
+		seeded := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, seeded)).To(Succeed())
+		seeded.Status.Paused = true
+		seeded.Status.PausedPodUID = string(smaller.UID)
+		seeded.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+		seeded.Status.CheckpointGeneration = 1
+		seeded.Status.CheckpointState = "creating"
+		seeded.Status.CheckpointLevel = "transport"
+		seeded.Status.CheckpointSizeBytes = 1234
+		seeded.Status.CheckpointAttempts = 1
+		seeded.Status.CheckpointError = "boom"
+		seeded.Status.LastCheckpointGeneration = 1
+		seeded.Status.CleanupState = "failed"
+		seeded.Status.CleanupAttempts = 2
+		seeded.Status.CleanupError = "bam"
+		seeded.Status.LastCleanupGeneration = 1
+		seeded.Status.CleanupUsageBeforeBytes = 900
+		seeded.Status.CleanupMeasured = true
+		seeded.Status.LastCleanupReport = &storagev1alpha1.CleanupReport{
+			CandidateBytes: 10, UnlinkedBytes: 5, HeldOpenBytes: 0, ReclaimedBytes: 5,
+		}
+		Expect(k8sClient.Status().Update(ctx, seeded)).To(Succeed())
+
 		for _, pod := range []*corev1.Pod{smaller, larger} {
 			Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
 			Eventually(func() bool {
@@ -215,6 +240,23 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.WindowSeconds).To(BeZero())
 		Expect(updated.Status.Phase).To(Equal("Normal"))
 		Expect(updated.Status.EstimateQuality).To(Equal(estimateInsufficient))
+		Expect(updated.Status.Paused).To(BeFalse())
+		Expect(updated.Status.PausedPodUID).To(BeEmpty())
+		Expect(updated.Status.RecoveryStartedAt).To(BeNil())
+		Expect(updated.Status.CheckpointGeneration).To(BeZero())
+		Expect(updated.Status.CheckpointState).To(BeEmpty())
+		Expect(updated.Status.CheckpointLevel).To(BeEmpty())
+		Expect(updated.Status.CheckpointSizeBytes).To(BeZero())
+		Expect(updated.Status.CheckpointAttempts).To(BeZero())
+		Expect(updated.Status.CheckpointError).To(BeEmpty())
+		Expect(updated.Status.LastCheckpointGeneration).To(BeZero())
+		Expect(updated.Status.CleanupState).To(BeEmpty())
+		Expect(updated.Status.CleanupAttempts).To(BeZero())
+		Expect(updated.Status.CleanupError).To(BeEmpty())
+		Expect(updated.Status.LastCleanupGeneration).To(BeZero())
+		Expect(updated.Status.CleanupUsageBeforeBytes).To(BeZero())
+		Expect(updated.Status.CleanupMeasured).To(BeFalse())
+		Expect(updated.Status.LastCleanupReport).To(BeNil())
 	})
 
 	It("rejects an empty selector instead of matching every Pod", func() {
