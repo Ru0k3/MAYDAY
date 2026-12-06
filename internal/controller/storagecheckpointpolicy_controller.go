@@ -66,18 +66,18 @@ const (
 // warningConfig is the warning budget. Upload is measured: Benchmark 2
 // (docs/BUILD-NOTES.md) puts checkpoint create+upload+read-back at about
 // 8.9 ms/MiB, so the controller sizes Upload per reconcile from the
-// threshold (WarningConfig.ForSize) instead of a fixed guess. Pause,
-// Checkpoint, Verify, Cleanup, Buffer and the decision margin are still
-// guesses — pause and cleanup wall-clock times were never measured, and
-// create/verify were not timed separately from the combined run.
+// threshold (WarningConfig.ForSize) instead of a fixed guess. Pause and
+// Cleanup are measured too (step 7 timing runs): the slowest of three
+// Warning runs was 0.87ms pause and 2.06s cleanup, budgeted at 1ms and 3s.
+// Checkpoint, Verify, Buffer and the decision margin remain estimates.
 var warningConfig = predict.WarningConfig{
 	Required: predict.Required{
-		Pause:      5 * time.Second,
+		Pause:      time.Millisecond,
 		Checkpoint: 10 * time.Second,
 		// Upload is set per reconcile by ForSize; zero here means unset.
 		Upload:  0,
 		Verify:  5 * time.Second,
-		Cleanup: 10 * time.Second,
+		Cleanup: 3 * time.Second,
 		Buffer:  10 * time.Second,
 	},
 	DecisionMargin: 10 * time.Second,

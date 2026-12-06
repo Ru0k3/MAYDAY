@@ -212,6 +212,36 @@ Cleanup window (checkpoint done -> cleanup done, includes the controller poll an
 checkpoint took 97s in one run (about 9.7MB/s), far below the step-6 benchmark; the
 host was under load, and the numbers above are reclamation, not throughput.
 
+### Warning budget timing (step 7)
+
+The kubelet publishes `ephemeral-storage.usedBytes` in ~90s steps, so at the step 7
+fill rate (20MiB every 3s) the 5s poll jumps from the last pre-refresh reading past
+the 10s-wide Warning band straight to Critical. The three measured runs therefore
+kept the same 1Gi limit and 5s poll, prefilled 580MiB, waited until the Summary API
+showed the prefill, and then sent one 36MiB upload (`-fill=false`) so a single 36MiB
+step landed inside the Warning band. The upload uses the same writer path as the
+filler.
+
+| Run | Phase path | Checkpoint | Pause = Paused - PhaseChanged | Cleanup = CleanupCompleted - CheckpointVerified |
+|---|---|---|---|---|
+| 1 | Normal -> Warning | 645,933,056 B | 0.87 ms | 2.055 s |
+| 2 | Normal -> Warning | 645,933,056 B | 0.67 ms | 2.050 s |
+| 3 | Normal -> Warning | 645,933,056 B | 0.72 ms | 2.057 s |
+
+All three runs had one event per reason, no manager restart and no duplicate event
+series. The slowest values are 0.87ms pause and 2.057s cleanup; `warningConfig`
+budgets them at 1ms and 3s. An earlier 1GiB Critical pilot measured 0.93ms and
+2.067s, so the cleanup budget is not sensitive to the 616MiB-to-1GiB size range.
+Cleanup floors near 2s because the app waits its 2s tombstone grace before the
+delete pass.
+
+The controller writes `events.k8s.io/v1` events, so `lastTimestamp` is empty and
+`kubectl get events --sort-by=.lastTimestamp` does not order them; the gaps above
+come from `eventTime`. One earlier run hit a node-wide API stall: the manager lost
+leader election and exited, and the restarted manager's duplicate cleanup call read
+the app's replay cache (0.66ms). That run is excluded; it is why the benchmark
+manager ran with leader election off.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
@@ -350,10 +380,12 @@ the tie and the case where a larger usage must still win.
   and `hack/record-traces.sh` recreate them; recording starts only after the
   initial fill is visible, so the 0-to-prefill transient is not scored.
 - The replay (`internal/predict/trace_test.go`) runs every algorithm through the
-  real `NextLevel` rule with the shipped warning budget: T_required 70s
-  (5+10+30+5+10+10) plus a 10s decision margin. A warning is timely when its lead
-  is at least 70s; a crossing with no timely warning is missed; a warning on a
-  trace that never crosses is false.
+  real `NextLevel` rule with the step-10 warning budget: T_required 70s
+  (5+10+30+5+10+10) plus a 10s decision margin. This keeps the score comparable
+  with the traces it was recorded against; the current `warningConfig` has
+  measured Pause and Cleanup and a smaller total. A warning is timely when its
+  lead is at least 70s; a crossing with no timely warning is missed; a warning on
+  a trace that never crosses is false.
 - Cluster fact: this kubelet refreshes `ephemeral-storage.usedBytes` in steps of
   roughly 75s while its measurement timestamp advances every second. The
   controller therefore sees stale-looking steps, not a smooth line, and a fast
@@ -447,7 +479,7 @@ controller sizes Upload per reconcile from the measured 8.9 ms/MiB
 | 1. Scaffold + CRD types | done |
 | 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes. Superseded at step 10: the shipped estimator is C (least-squares over six intervals) plus the burst check. |
-| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Upload in `warningConfig` is sized per reconcile from measured throughput (8.9 ms/MiB, Benchmark 2); Pause, Checkpoint, Verify, Cleanup, Buffer and the margin are still guesses — pause and cleanup wall-clock times were never measured (audit fix, Dec 6). |
+| 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Upload in `warningConfig` is sized per reconcile from measured throughput (8.9 ms/MiB, Benchmark 2); Pause and Cleanup are measured at 0.87ms and 2.06s (step 7 timing runs) and budgeted at 1ms and 3s. Checkpoint, Verify, Buffer and the margin remain estimates. |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
 | 6. Checkpoint (v3a) | done: app-direct multipart upload to the S3-compatible backend (SeaweedFS on this host, Rook Ceph RGW target), manifest, six-point verification up to `restore`. Benchmark 2 recorded. |
 | 7. Cleanup (v3b) | done: candidate manifest, stable fencing lease, tombstone/quarantine/revalidate/delete in the example app, replayable report, Summary-API measured reclamation. Benchmark 5 recorded above. |
