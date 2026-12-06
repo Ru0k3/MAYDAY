@@ -534,7 +534,7 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		*changed = true
 		return
 	}
-	if result.UnlinkedBytes < 0 || result.HeldOpenBytes < 0 ||
+	if result.CandidateBytes < 0 || result.UnlinkedBytes < 0 || result.HeldOpenBytes < 0 ||
 		result.HeldOpenBytes > result.UnlinkedBytes || result.ReclaimedBytes < 0 {
 		r.cleanupFailed(policy, status, gen, fmt.Errorf("impossible reclamation report: %+v", result))
 		*changed = true

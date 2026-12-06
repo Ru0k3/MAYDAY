@@ -162,6 +162,21 @@ func TestManageCleanupRejectsImpossibleNumbers(t *testing.T) {
 	if status.CleanupState != "failed" {
 		t.Fatalf("heldOpen > unlinked must fail: %q", status.CleanupState)
 	}
+
+	policy, pod, status = cleanupFixture()
+	app = &cleanupApp{
+		manifest: appclient.CleanupManifest{Generation: 1},
+		result:   appclient.CleanupResult{CandidateBytes: -1, UnlinkedBytes: 5, HeldOpenBytes: 0, ReclaimedBytes: 5},
+	}
+	r = &StorageCheckpointPolicyReconciler{App: app}
+	changed = false
+	r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
+	if status.CleanupState != "failed" {
+		t.Fatalf("negative candidate bytes must fail: %q", status.CleanupState)
+	}
+	if status.LastCleanupReport != nil {
+		t.Fatal("an impossible report must not be recorded")
+	}
 }
 
 func TestManageCleanupStopsAfterCap(t *testing.T) {
