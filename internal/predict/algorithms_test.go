@@ -43,7 +43,7 @@ func TestAlgorithmsAgreeWithTwoSamples(t *testing.T) {
 	samples := series(base, 1*gib, 2*gib)
 
 	for _, alg := range algorithms {
-		got := EstimateWith(alg, samples, 10*gib, base.Add(10*time.Second), time.Minute)
+		got := EstimateWith(alg, samples, 10*gib, base.Add(10*time.Second), time.Minute, time.Minute)
 		if math.Abs(got.VelocityBytesPerSec-float64(gib)/10) > 1e-6 {
 			t.Errorf("%s velocity = %v, want %v", alg, got.VelocityBytesPerSec, float64(gib)/10)
 		}
@@ -59,7 +59,7 @@ func TestAlgorithmsAgreeOnLinearGrowth(t *testing.T) {
 	want := float64(100<<20) / 10
 
 	for _, alg := range algorithms {
-		got := EstimateWith(alg, samples, 1<<30, base.Add(50*time.Second), time.Minute)
+		got := EstimateWith(alg, samples, 1<<30, base.Add(50*time.Second), time.Minute, time.Minute)
 		if math.Abs(got.VelocityBytesPerSec-want) > 1e-6 {
 			t.Errorf("%s velocity = %v, want %v", alg, got.VelocityBytesPerSec, want)
 		}
@@ -72,11 +72,11 @@ func TestMedianSlopeRejectsOneOutlier(t *testing.T) {
 	samples := series(base,
 		0, 100<<20, 400<<20, 450<<20, 500<<20, 550<<20, 600<<20)
 
-	median := EstimateWith(AlgorithmMedianSlope, samples, 0, base, 0).VelocityBytesPerSec
+	median := EstimateWith(AlgorithmMedianSlope, samples, 0, base, 0, 0).VelocityBytesPerSec
 	if math.Abs(median-float64(100<<20)/10) > 1e-6 {
 		t.Errorf("median slope = %v, want %v", median, float64(100<<20)/10)
 	}
-	consecutive := EstimateWith(AlgorithmConsecutive, samples, 0, base, 0).VelocityBytesPerSec
+	consecutive := EstimateWith(AlgorithmConsecutive, samples, 0, base, 0, 0).VelocityBytesPerSec
 	if consecutive == median {
 		t.Error("consecutive slope should be moved by the outlier")
 	}
@@ -89,7 +89,7 @@ func TestWindowIgnoresOlderHistory(t *testing.T) {
 	samples := series(base, usage...)
 
 	for _, alg := range []Algorithm{AlgorithmWindowAverage, AlgorithmRegression, AlgorithmEWMA, AlgorithmMedianSlope} {
-		got := EstimateWith(alg, samples, 10<<30, base.Add(time.Duration(len(usage)-1)*10*time.Second), time.Minute)
+		got := EstimateWith(alg, samples, 10<<30, base.Add(time.Duration(len(usage)-1)*10*time.Second), time.Minute, time.Minute)
 		if math.Abs(got.VelocityBytesPerSec-float64(100<<20)/10) > 1e-6 {
 			t.Errorf("%s velocity = %v, want the recent %v", alg, got.VelocityBytesPerSec, float64(100<<20)/10)
 		}
@@ -99,7 +99,7 @@ func TestWindowIgnoresOlderHistory(t *testing.T) {
 func TestEwmaWeightsNewestInterval(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	samples := series(base, 0, 0, 0, 100<<20)
-	got := EstimateWith(AlgorithmEWMA, samples, 0, base, 0).VelocityBytesPerSec
+	got := EstimateWith(AlgorithmEWMA, samples, 0, base, 0, 0).VelocityBytesPerSec
 	// Slopes 0, 0, 10MiB/s: 0.4*10 after one non-zero interval.
 	want := ewmaAlpha * float64(100<<20) / 10
 	if math.Abs(got-want) > 1e-6 {
@@ -114,7 +114,7 @@ func TestAlgorithmsHandleFlatAndFalling(t *testing.T) {
 
 	for _, alg := range algorithms {
 		for name, samples := range map[string][]Sample{"flat": flat, "falling": falling} {
-			got := EstimateWith(alg, samples, 1<<30, base.Add(30*time.Second), time.Minute)
+			got := EstimateWith(alg, samples, 1<<30, base.Add(30*time.Second), time.Minute, time.Minute)
 			if got.Quality != QualityOK {
 				t.Errorf("%s/%s quality = %q, want ok", alg, name, got.Quality)
 			}
@@ -130,7 +130,7 @@ func TestBurstSlopeKeepsLastInterval(t *testing.T) {
 	// Flat, then an 80MiB jump in the last 10s.
 	samples := series(base, 0, 0, 0, 0, 0, 0, 80<<20)
 
-	smoothed := EstimateWith(AlgorithmRegression, samples, 0, base, 0).VelocityBytesPerSec
+	smoothed := EstimateWith(AlgorithmRegression, samples, 0, base, 0, 0).VelocityBytesPerSec
 	burst := burstSlope(smoothed, samples)
 	if math.Abs(burst-float64(80<<20)/10) > 1e-6 {
 		t.Errorf("burst slope = %v, want the last interval", burst)
@@ -152,7 +152,7 @@ func BenchmarkEstimateAlgorithms(b *testing.B) {
 	for _, alg := range algorithms {
 		b.Run(string(alg), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				EstimateWith(alg, samples, 1<<30, now, time.Minute)
+				EstimateWith(alg, samples, 1<<30, now, time.Minute, time.Minute)
 			}
 		})
 	}

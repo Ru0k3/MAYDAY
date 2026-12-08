@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -174,6 +175,225 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		second := &storagev1alpha1.StorageCheckpointPolicy{}
 		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
 		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
+	})
+
+	// The v1 dead-reckoning patch wrote status on every estimate change, and
+	// the projected TTE moves with the wall clock on every reconcile, so a
+	// status write triggered a watch event that reconciled again and wrote
+	// again (59 writes in one second on the laptop cluster). These specs pin
+	// the v2 gate: a write happens only on a new sample, a level change, or
+	// a worst-Pod change. Usage is nil here, so no sampling happens; the
+	// samples are seeded directly, and only the seeded Pod has any, so it is
+	// the worst Pod. The seeded pair gives a set, ticking TTE.
+	It("does not rewrite status when the projected TTE ticks with no new sample", func() {
+		// The velocity must be high enough that the projection actually
+		// moves between two back-to-back reconciles: at 10 B/s the
+		// projection moves 0.05 bytes in 5ms, which truncates away in the
+		// int64 projected value and the TTE looks frozen. At 10 MiB/s a
+		// few ms move it by tens of kilobytes, so v1 writes and v2 must
+		// not. That needs a Pod with a 1Gi limit, not the 100000-byte
+		// `larger` Pod from BeforeEach.
+		//
+		// The seed times are truncated to seconds, as the real sensor
+		// is: the kubelet timestamp is a metav1.Time, second precision,
+		// so a status round trip preserves it exactly. Nanosecond seed
+		// times would make the refetched MeasurementTime differ from the
+		// sample on every reconcile and fake a new sample.
+		big := newPod("big", "1Gi")
+		Expect(k8sClient.Create(ctx, big)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, big, client.GracePeriodSeconds(0)))).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: big.Name}, &corev1.Pod{})
+				return apierrors.IsNotFound(err)
+			}).Should(BeTrue())
+		})
+
+		now := time.Now().Truncate(time.Second)
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+		}
+		reconciler.samples.append(big.UID, measure.Sample{
+			Time: now.Add(-20 * time.Second), Fetched: now.Add(-20 * time.Second), UsedBytes: 800 << 20,
+		})
+		reconciler.samples.append(big.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 900 << 20,
+		})
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		first := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
+		Expect(first.Status.TimeToEvictionSeconds).NotTo(BeNil())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		second := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
+		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
+		// The published TTE is a snapshot from the last sample, not a live
+		// clock: it must not have ticked between the two reconciles.
+		Expect(*second.Status.TimeToEvictionSeconds).To(Equal(*first.Status.TimeToEvictionSeconds))
+	})
+
+	It("writes status when a new sample arrives", func() {
+		// Second-aligned seed times, as the real sensor is (see the
+		// spec above): otherwise the refetched MeasurementTime differs
+		// from the sample and fakes a new sample on every reconcile.
+		now := time.Now().Truncate(time.Second)
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+		}
+		reconciler.samples.append(larger.UID, measure.Sample{
+			Time: now.Add(-20 * time.Second), Fetched: now.Add(-20 * time.Second), UsedBytes: 800,
+		})
+		reconciler.samples.append(larger.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 900,
+		})
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		first := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
+
+		reconciler.samples.append(larger.UID, measure.Sample{
+			Time: now, Fetched: now, UsedBytes: 1000,
+		})
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		second := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
+		Expect(second.ResourceVersion).NotTo(Equal(first.ResourceVersion))
+		Expect(second.Status.ObservedUsageBytes).To(Equal(int64(1000)))
+	})
+
+	It("writes status when the level changes with no new sample", func() {
+		// Second-aligned seed times, as the real sensor is (see the
+		// first spec): otherwise the refetched MeasurementTime differs
+		// from the sample and the write would be faked by the precision
+		// artifact, not by the level change this spec is proving.
+		now := time.Now().Truncate(time.Second)
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+		}
+		reconciler.samples.append(larger.UID, measure.Sample{
+			Time: now.Add(-20 * time.Second), Fetched: now.Add(-20 * time.Second), UsedBytes: 800,
+		})
+		reconciler.samples.append(larger.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 900,
+		})
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		first := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
+		Expect(first.Status.Phase).To(Equal("Normal"))
+
+		// Lower the ceiling below the projected TTE: same samples, no new
+		// fetch, but the level must still escalate and be written.
+		ceiling := int64(1100)
+		first.Spec.PolicyThresholdBytes = &ceiling
+		Expect(k8sClient.Update(ctx, first)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		second := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
+		Expect(second.ResourceVersion).NotTo(Equal(first.ResourceVersion))
+		Expect(second.Status.Phase).To(Equal("Critical"))
+	})
+
+	It("persists a pause confirmed on a tick with no new sample", func() {
+		// A pause that succeeds on a watch-triggered tick (no new
+		// sample, no level change) must still be written: act() decides
+		// from the persisted Paused flag, so a discarded confirmation
+		// is re-issued on the next poll — and a duplicate resume
+		// restarts the app's ramp. The flaky app fails its first
+		// pause, then succeeds. The Pod needs a PodIP and the Policy
+		// an app port, or act() returns early.
+		big := newPod("big-pause", "1Gi")
+		Expect(k8sClient.Create(ctx, big)).To(Succeed())
+		big.Status.PodIP = testPodIP
+		Expect(k8sClient.Status().Update(ctx, big)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, big, client.GracePeriodSeconds(0)))).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: big.Name}, &corev1.Pod{})
+				return apierrors.IsNotFound(err)
+			}).Should(BeTrue())
+		})
+
+		// Second-aligned seed times, as the real sensor is (see the
+		// first spec): 800 -> 900 MiB at 10 MiB/s against a 1Gi limit
+		// is Critical, so act() pauses.
+		now := time.Now().Truncate(time.Second)
+		app := &flakyApp{}
+		reconciler := &StorageCheckpointPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: &stubEvents{},
+			App:      app,
+		}
+		reconciler.samples.append(big.UID, measure.Sample{
+			Time: now.Add(-20 * time.Second), Fetched: now.Add(-20 * time.Second), UsedBytes: 800 << 20,
+		})
+		reconciler.samples.append(big.UID, measure.Sample{
+			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 900 << 20,
+		})
+		pauseCalls := func() int {
+			n := 0
+			for _, c := range app.calls {
+				if strings.HasPrefix(c, "pause ") {
+					n++
+				}
+			}
+			return n
+		}
+
+		// First tick: the pause fails, but the new sample opens the
+		// gate, so status is written with Paused false.
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pauseCalls()).To(Equal(1))
+
+		first := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
+		Expect(first.Status.Phase).To(Equal("Critical"))
+		Expect(first.Status.Paused).To(BeFalse())
+
+		// Second tick, no new sample: the retry succeeds. The
+		// confirmation must be persisted even though nothing else
+		// changed.
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pauseCalls()).To(Equal(2))
+
+		second := &storagev1alpha1.StorageCheckpointPolicy{}
+		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
+		Expect(second.Status.Paused).To(BeTrue())
+		Expect(second.Status.PausedPodUID).To(Equal(string(big.UID)))
+
+		// Third tick, a new sample arrives: the pause is already
+		// confirmed, so act() must not call the app again.
+		reconciler.samples.append(big.UID, measure.Sample{
+			Time: now, Fetched: now, UsedBytes: 950 << 20,
+		})
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pauseCalls()).To(Equal(2))
 	})
 
 	It("clears status when no selected Pod has a sample", func() {

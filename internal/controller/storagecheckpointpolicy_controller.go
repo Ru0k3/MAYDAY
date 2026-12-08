@@ -63,12 +63,14 @@ const (
 	recoverySettle = 30 * time.Second
 )
 
-// sensorRefreshSeconds is how often the kubelet refreshes filesystem stats:
-// about 90s on k3d (measured, see docs/BUILD-NOTES.md). Housekeeping runs
-// every 10s, but the disk numbers travel a slower path and the Summary API
-// serves cached values, so a reading younger than one refresh cycle is
-// current for this sensor, not stale. Re-measure the fs-stats time steps if
-// the cluster changes; this is a measured value, not a law of Kubernetes.
+// sensorRefreshSeconds is how often the kubelet's ephemeral-storage VALUE
+// changes: about 90s on k3d (measured, see docs/BUILD-NOTES.md). The
+// fs-stats timestamp advances on every fetch, so a reading is never 90s
+// old by its timestamp — what lags is usedBytes, which holds constant for
+// ~80-160s and then steps. A value younger than one refresh cycle is
+// current for this sensor, not stale. Re-measure the usedBytes step
+// interval if the cluster changes; this is a measured value, not a law of
+// Kubernetes.
 const sensorRefreshSeconds = 90
 
 // warningConfig is the warning budget. Upload is measured: Benchmark 2
@@ -240,73 +242,90 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 }
 
 // publishWorst writes the worst selected Pod and its least-squares estimate to
-// status, and only when something changed, so a status write cannot drive a
-// reconcile loop.
+// status. A write happens only when a new sample arrived, the level changed,
+// the worst Pod changed, or a pause/resume was confirmed: the projected TTE
+// moves with the wall clock on every reconcile, so writing on any estimate
+// change turns one write into a reconcile loop (the write triggers a watch
+// event, which reconciles again, which writes again — 59 writes in one
+// second on the laptop cluster). The level still decides on the projected
+// TTE every tick, so a projection-driven level change between polls is
+// still written. Checkpoint/cleanup progress does not open the gate: it is
+// re-derived on the next poll tick, when a new sample opens the gate, and a
+// failing checkpoint increments its attempt count on every tick, which
+// would reintroduce the loop. Pause/resume confirmation does open it:
+// act() only calls the app when wantPaused flips, so once the confirmation
+// is persisted the next tick sees confirmed == wantPaused and makes no
+// call, which cannot loop. Without it, a pause that succeeds on a
+// no-sample tick is discarded and re-issued on the next poll, and a
+// duplicate resume restarts the app's ramp.
 func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
 	log := logf.FromContext(ctx)
 	now := time.Now()
 
 	worst, usedBytes, found := r.worstPod(pods, 3*interval)
 	status := policy.Status.DeepCopy()
-	changed := false
 
-	if found {
-		if status.ObservedPod != worst.Name {
+	// No Pod selected: the incident ends with the Pod. Clearing the status
+	// is itself the write; once cleared, the next reconcile finds nothing
+	// to clear and stops.
+	if !found {
+		if !clearStaleStatus(status) {
+			return
+		}
+	} else {
+		window := r.samples.window(worst.UID)
+		// (a) A new sample arrived for the worst Pod: the newest sample's
+		// kubelet time differs from the published MeasurementTime. The
+		// timestamp is fresh on every fetch, so this fires on every poll
+		// and never on a watch-triggered extra reconcile.
+		newSample := status.MeasurementTime == nil ||
+			!window[len(window)-1].Time.Equal(status.MeasurementTime.Time)
+		// (c) The worst Pod changed.
+		podChanged := status.ObservedPod != worst.Name
+		if podChanged {
 			if status.ObservedPod != "" {
 				r.event(policy, corev1.EventTypeNormal, "WorstPodChanged",
 					fmt.Sprintf("worst Pod changed from %s to %s", status.ObservedPod, worst.Name))
 			}
 			status.ObservedPod = worst.Name
-			changed = true
 		}
-		if status.ObservedUsageBytes != usedBytes {
-			status.ObservedUsageBytes = usedBytes
-			changed = true
-		}
+		status.ObservedUsageBytes = usedBytes
 
-		window := r.samples.window(worst.UID)
 		samples := make([]predict.Sample, len(window))
 		for i := range window {
 			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
 		}
 		threshold := thresholdBytes(policy, worst)
-		// A reading is stale only when it is older than one sensor refresh
-		// plus two polls. Three missed polls wrongly called most readings
-		// stale on a 90s sensor, freezing the level between refreshes.
-		estimate := predict.Estimate(samples, threshold, now, time.Duration(sensorRefreshSeconds)*time.Second+2*interval)
+		// A value is stale only when it has not changed for longer than
+		// one sensor refresh plus two polls. The timestamp is fresh on
+		// every fetch; what lags is the value, so the stale clock runs
+		// from the last value change, not the last fetch. The projection
+		// age caps at one refresh: a value that has sat unchanged for
+		// longer is carried forward at most one refresh, not indefinitely.
+		estimate := predict.Estimate(samples, threshold, now,
+			time.Duration(sensorRefreshSeconds)*time.Second+2*interval,
+			time.Duration(sensorRefreshSeconds)*time.Second)
 		if estimate.ProjectedUsageBytes != usedBytes {
 			log.V(1).Info("Projected Pod storage forward to now",
 				"pod", worst.Name, "projectedBytes", estimate.ProjectedUsageBytes,
-				"readingBytes", usedBytes, "age", now.Sub(window[len(window)-1].Time),
+				"readingBytes", usedBytes, "ageSeconds", estimate.ProjectionAgeSeconds,
 				"velocityBytesPerSec", estimate.VelocityBytesPerSec)
 		}
 
-		if status.VelocityBytesPerSec != estimate.VelocityBytesPerSec {
-			status.VelocityBytesPerSec = estimate.VelocityBytesPerSec
-			changed = true
-		}
-		if !sameFloat(status.TimeToEvictionSeconds, estimate.TimeToThresholdSeconds) {
-			status.TimeToEvictionSeconds = estimate.TimeToThresholdSeconds
-			changed = true
-		}
-		if status.EstimateQuality != estimate.Quality {
-			status.EstimateQuality = estimate.Quality
-			changed = true
-		}
-		if status.SampleCount != estimate.SampleCount {
-			status.SampleCount = estimate.SampleCount
-			changed = true
-		}
+		status.VelocityBytesPerSec = estimate.VelocityBytesPerSec
+		status.TimeToEvictionSeconds = estimate.TimeToThresholdSeconds
+		status.EstimateQuality = estimate.Quality
+		status.SampleCount = estimate.SampleCount
 		measurementTime := metav1.NewTime(window[len(window)-1].Time)
-		if status.MeasurementTime == nil || !status.MeasurementTime.Time.Equal(measurementTime.Time) {
-			status.MeasurementTime = &measurementTime
-			changed = true
-		}
-		if status.WindowSeconds != estimate.WindowSeconds {
-			status.WindowSeconds = estimate.WindowSeconds
-			changed = true
-		}
-		verifyReclamation(status, &changed)
+		status.MeasurementTime = &measurementTime
+		status.WindowSeconds = estimate.WindowSeconds
+
+		// Checkpoint/cleanup progress is tracked so pause, checkpoint,
+		// and cleanup can see their own mutations, but it does not open
+		// the write gate: it is re-derived on the next poll tick, when a
+		// new sample opens the gate.
+		actionChanged := false
+		verifyReclamation(status, &actionChanged)
 
 		// shortcut: only the Pod-limit risk path is wired; node pressure needs
 		// verified kubelet thresholds (Sections 5.2 and 14.4).
@@ -315,8 +334,9 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			oldLevel = predict.LevelNormal
 		}
 		nextLevel := predict.NextLevel(oldLevel, predict.Risk{
-			// The level decides on the projected usage, not the last reading:
-			// the reading can be ~90s old, and the projected value is where
+			// The level decides on the projected usage, not the last
+			// reading: the reading's value can be ~90s old (the timestamp
+			// is fresh, the value lags), and the projected value is where
 			// the Pod is now. status.ObservedUsageBytes above keeps the
 			// reading itself; the projection is a decision input, not a
 			// measurement.
@@ -330,15 +350,15 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		if enteredRecovery {
 			started := metav1.NewTime(now)
 			status.RecoveryStartedAt = &started
-			changed = true
 		}
-		if predict.Level(status.Phase) != nextLevel {
+		// (b) The level changed. The projected TTE moves between polls,
+		// so this is what carries a projection-driven escalation to
+		// status when no new sample arrived.
+		levelChanged := predict.Level(status.Phase) != nextLevel
+		if levelChanged {
 			status.Phase = string(nextLevel)
-			changed = true
 			if oldLevel != nextLevel {
-				if beginNewGeneration(status, nextLevel) {
-					changed = true
-				}
+				beginNewGeneration(status, nextLevel)
 				eventType := corev1.EventTypeNormal
 				if nextLevel == predict.LevelWarning || nextLevel == predict.LevelCritical {
 					eventType = corev1.EventTypeWarning
@@ -348,18 +368,16 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			}
 		}
 		// Pause/resume runs every tick, not just on transitions: a failed
-		// call retries on the next poll until the app confirms.
-		r.act(ctx, policy, status, worst, nextLevel, &changed)
-		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &changed)
-	} else {
-		// The selected Pods are gone or have no sample: stale estimates must not
-		// keep looking healthy, and the incident ends with the Pod.
-		if clearStaleStatus(status) {
-			changed = true
+		// call retries on the next poll until the app confirms. Its
+		// confirmation opens the write gate (see the doc comment above);
+		// checkpoint/cleanup progress does not.
+		pauseChanged := false
+		r.act(ctx, policy, status, worst, nextLevel, &pauseChanged)
+		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &actionChanged)
+
+		if !newSample && !podChanged && !levelChanged && !pauseChanged {
+			return
 		}
-	}
-	if !changed {
-		return
 	}
 
 	policy.Status = *status
@@ -809,13 +827,6 @@ func thresholdBytes(policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.
 		return *ceiling
 	}
 	return limit
-}
-
-func sameFloat(a, b *float64) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 // worstPod picks by share of the Pod's ephemeral-storage limit, falling back

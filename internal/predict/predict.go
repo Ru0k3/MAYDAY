@@ -44,9 +44,16 @@ type Result struct {
 	SampleCount            int
 	WindowSeconds          float64
 	// ProjectedUsageBytes is the usage carried forward to the estimate time:
-	// the last reading plus velocity times the reading's age, when the Pod is
-	// still growing. It equals the last reading when the usage is flat,
-	// falling, fresh, or too stale to project, so callers can use it
-	// unconditionally.
+	// the last reading plus velocity times the value's age, when the Pod is
+	// still growing. The age counts from the last value change, not the
+	// last fetch: the kubelet's fs-stats timestamp advances on every fetch
+	// while usedBytes only steps about every 90s, so the fetch time says
+	// nothing about how old the value is. It equals the last reading when
+	// the usage is flat, falling, fresh, or too stale to project, so
+	// callers can use it unconditionally.
 	ProjectedUsageBytes int64
+	// ProjectionAgeSeconds is the value age the projection used, in
+	// seconds, after the projection cap. Zero when no projection was
+	// computed (too few samples, or a stale value).
+	ProjectionAgeSeconds float64
 }

@@ -137,9 +137,9 @@ func replay(tr usageTrace, alg Algorithm, withBurst bool) traceScore {
 	for i, poll := range polls {
 		var est Result
 		if withBurst {
-			est = EstimateWithBurst(alg, polls[:i+1], tr.ThresholdBytes, poll.Time, traceMaxAge)
+			est = EstimateWithBurst(alg, polls[:i+1], tr.ThresholdBytes, poll.Time, traceMaxAge, traceMaxAge)
 		} else {
-			est = EstimateWith(alg, polls[:i+1], tr.ThresholdBytes, poll.Time, traceMaxAge)
+			est = EstimateWith(alg, polls[:i+1], tr.ThresholdBytes, poll.Time, traceMaxAge, traceMaxAge)
 		}
 		risk := Risk{
 			UsageBytes:             poll.UsedBytes,

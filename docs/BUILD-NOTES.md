@@ -245,9 +245,12 @@ manager ran with leader election off.
 ### Dead reckoning on the 90s sensor (fix/dead-reckoning)
 
 The stale limit was three missed polls (`3 * interval`, 33s at an 11s poll),
-but the sensor itself refreshes only about every 90s, so most readings were
-wrongly called stale, the level froze between refreshes, and the TTE was
-computed from a reading up to 90s old. Two controller-side changes, no Pod
+but the sensor's *value* refreshes only about every 90s, so the TTE was
+computed from a value up to 90s old and the level lagged the real fill by
+up to ~90s. Correction to the v1 premise (v2, 9 Dec 2026): the kubelet
+fs-stats *timestamp* advances on every fetch — it is fresh. What lags
+~90s is the `usedBytes` value, which steps every ~80-160s. The staleness
+lives in the value, not the timestamp. Two controller-side changes, no Pod
 overhead (no new Pod calls, no sidecar, no app-contract change):
 
 - Dead reckoning (`internal/predict`): `Result.ProjectedUsageBytes` carries
@@ -268,13 +271,70 @@ estimate. If the Pod's real fill rate spikes between readings, the
 projection underestimates; the burst check and the next refresh correct it,
 but there is no guarantee for a Pod that fills in under ~90s. The 90s
 refresh is measured on k3d/k3s: if the cluster changes, re-measure the
-fs-stats `time` steps and update `sensorRefreshSeconds`.
+`usedBytes` value steps and update `sensorRefreshSeconds`.
 
-Live re-run still to do (same calibration as the timing runs above: 1Gi
-limit, 5s poll, 580MiB prefill, one 36MiB upload): Warning must fire on a
-poll where the reading is still below the Warning band but the projection
-crosses it. Record the phase-change event times from `eventTime` here when
-that run lands.
+Live re-run (laptop cluster, 8 Dec 2026, v1 patch at `173877e`): steps 1-5
+green — gofmt clean, `go vet` 0, `make test` exit 0 (controller 88.2%,
+predict 94.8%), diff exactly the 6 expected files, 304 insertions / 10
+deletions. Step 6: the literal 580MiB prefill + 36MiB upload reproduced the
+burst failure — Normal -> Critical at 18:12:05 (usedBytes 608,186,368,
+velocity 121,635,635 B/s, TTE 3.15s) because the whole prefill appeared in
+one poll. With a tuned 540MiB prefill + one 44MiB step: Normal -> Notice at
+18:31:15.531, Notice -> Warning at 18:31:20.331 (`eventTime`), Paused at
+18:31:20.332; reading 612,442,112 B, velocity 9,227,468.8 B/s, reading TTE
+50.0s against a 47.11s warning line, projection crosses 47.11s at age
+~2.9s. Warning fired on the projection, as designed — but the run also
+exposed the two v2 defects below.
+
+### Dead reckoning v2 (fix/dead-reckoning, on top of v1)
+
+Two defects found on the laptop live run, both fixed here:
+
+- **Status hot loop (real bug).** The projected TTE depends on wall-clock
+  `now`, so `status.TimeToEvictionSeconds` differed on every reconcile.
+  v1's `publishWorst` wrote status on any estimate change, so the write
+  triggered a watch event, which reconciled again and wrote again: 59
+  status writes in one second, 288 in ~9s, plus etcd "database is locked"
+  errors. v2 writes status only when a new sample arrived, the level
+  changed, or the worst Pod changed — never merely because the projected
+  TTE ticked. The level decision still uses the projected TTE on every
+  tick, so a projection-driven level change between polls is still written
+  (the level-change condition covers it). Action state (checkpoint /
+  cleanup progress) no longer opens the write gate either: it is
+  re-derived on the next poll, and a failing checkpoint increments its
+  attempt counter every tick, which would reintroduce the loop. Three new
+  envtest specs pin the gate: no rewrite on a ticking TTE with no new
+  sample, a write on a new sample, a write on a level change with no new
+  sample. The no-rewrite spec needs a 10 MiB/s velocity to discriminate:
+  at 10 B/s the projection moves 0.05 bytes in 5ms, which truncates away
+  in the int64 projected value, so v1 passed it too. Seed times are
+  truncated to seconds, as the real sensor is: the kubelet timestamp is a
+  `metav1.Time`, so a status round trip preserves it exactly, and
+  nanosecond seed times would fake a new sample on every reconcile. One
+  refinement from review: a pause/resume confirmation also opens the
+  gate. `act()` decides from the persisted Paused flag, so a pause that
+  succeeds on a no-sample tick would be discarded and re-issued on the
+  next poll — and a duplicate resume restarts the app's ramp
+  (`startRamp` resets it to 10%). The confirmation only changes when
+  wantPaused flips, so once persisted the next tick makes no call and it
+  cannot loop. Checkpoint/cleanup progress still does not open the gate.
+  A fourth spec pins it with a flaky app (first pause fails, then
+  succeeds): the confirmation is persisted on the no-sample tick and the
+  app is not called again on the next poll.
+- **Wrong age premise.** v1 measured the projection age from the fetch
+  timestamp (`now - last.Time`), assuming it is up to 90s old. Raw probes
+  show the timestamp advances on every fetch while the *value* lags ~90s,
+  so that age was 0-5s and the projection bought about one poll interval.
+  v2 measures the age from when the value last changed
+  (`lastValueChangeTime`, the most recent sample whose `usedBytes`
+  differs from its predecessor), capped at `sensorRefreshSeconds` (90s).
+  Right after a jump the value is fresh (age ~0); as it sits unchanged,
+  the age grows to the cap and the projection grows with it. The 90s
+  stale limit itself is unchanged — it matches the value lag. The
+  `Estimate`/`EstimateWith`/`EstimateWithBurst` signatures take a
+  `projectionCap` (cap <= 0 means no cap); `Result` gains
+  `ProjectionAgeSeconds`, the capped age actually used. Tests build a
+  value-change history (ramp-then-freeze), not just fetch times.
 
 ## Slow resume ramp + retry budget (step 8)
 

@@ -48,23 +48,27 @@ const (
 // over the six-interval window) plus the burst check. C won the Section 6.2
 // trace comparison; see docs/BUILD-NOTES.md, step 10. thresholdBytes <= 0
 // leaves the TTE unknown. maxAge <= 0 disables the stale check.
-func Estimate(samples []Sample, thresholdBytes int64, now time.Time, maxAge time.Duration) Result {
-	return estimate(AlgorithmRegression, samples, thresholdBytes, now, maxAge, true)
+// projectionCap <= 0 means no cap: the projection uses the full value age.
+// The controller passes the sensor refresh (90s) as the cap, so a value
+// that has sat unchanged for longer than one refresh is carried forward
+// at most one refresh, not indefinitely.
+func Estimate(samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
+	return estimate(AlgorithmRegression, samples, thresholdBytes, now, maxAge, projectionCap, true)
 }
 
 // EstimateWith computes one algorithm without the burst check, so the trace
 // harness can compare the five on equal terms.
-func EstimateWith(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge time.Duration) Result {
-	return estimate(alg, samples, thresholdBytes, now, maxAge, false)
+func EstimateWith(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
+	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, false)
 }
 
 // EstimateWithBurst is EstimateWith plus the Section 6.2 last-interval check,
 // so the harness can score each algorithm's burst response on equal terms.
-func EstimateWithBurst(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge time.Duration) Result {
-	return estimate(alg, samples, thresholdBytes, now, maxAge, true)
+func EstimateWithBurst(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
+	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, true)
 }
 
-func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge time.Duration, burst bool) Result {
+func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration, burst bool) Result {
 	est := Result{SampleCount: len(samples), Quality: QualityInsufficient}
 	if len(samples) == 0 {
 		return est
@@ -90,33 +94,57 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 	est.VelocityBytesPerSec = velocity
 
 	last := samples[len(samples)-1]
-	// No projection without a trustworthy reading: stale data keeps the last
-	// reading as the projected usage, and the level logic holds the level.
+	// No projection without a trustworthy value: a stale value keeps the
+	// last reading as the projected usage, and the level logic holds the
+	// level.
 	est.ProjectedUsageBytes = last.UsedBytes
 
-	// A future kubelet timestamp is not stale.
-	if age := now.Sub(last.Time); maxAge > 0 && age > maxAge {
+	// Staleness runs on the value's age, not the fetch time. The kubelet's
+	// fs-stats timestamp advances on every fetch while usedBytes only
+	// steps about every 90s, so a reading can be minutes old by its value
+	// and seconds old by its timestamp. A future value-change time is not
+	// stale.
+	valueAge := now.Sub(lastValueChange(samples))
+	if maxAge > 0 && valueAge > maxAge {
 		est.Quality = QualityStale
 		return est
 	}
-	est.ProjectedUsageBytes = project(velocity, last, now)
+	age := valueAge
+	if projectionCap > 0 && age > projectionCap {
+		age = projectionCap
+	}
+	est.ProjectionAgeSeconds = age.Seconds()
+	est.ProjectedUsageBytes = project(velocity, last, age)
 	return withTTE(est, thresholdBytes)
 }
 
-// project carries the last reading forward to now at the measured velocity,
+// lastValueChange returns the time of the newest sample whose value differs
+// from its predecessor: the moment the sensor value last moved. If no
+// sample differs, the value last changed at or before the oldest sample,
+// so it returns the oldest sample's time, a lower bound on the value's age.
+// Samples must be in time order; the scan is by slice position.
+func lastValueChange(samples []Sample) time.Time {
+	for i := len(samples) - 1; i > 0; i-- {
+		if samples[i].UsedBytes != samples[i-1].UsedBytes {
+			return samples[i].Time
+		}
+	}
+	return samples[0].Time
+}
+
+// project carries the last reading forward by age at the measured velocity,
 // so a level decision uses where the Pod is now instead of where the sensor
-// last saw it. The kubelet refreshes filesystem stats about every 90s, so
-// without this the decision would use a reading up to 90s old. Flat,
-// falling, or future readings project to the reading itself.
-func project(velocity float64, last Sample, now time.Time) int64 {
+// value last moved. The value only steps about every 90s, so without this
+// the decision would use a value up to a refresh old. Flat, falling, or
+// future readings project to the reading itself.
+func project(velocity float64, last Sample, age time.Duration) int64 {
 	if velocity <= 0 {
 		return last.UsedBytes
 	}
-	age := now.Sub(last.Time).Seconds()
 	if age <= 0 {
 		return last.UsedBytes
 	}
-	projected := int64(float64(last.UsedBytes) + velocity*age)
+	projected := int64(float64(last.UsedBytes) + velocity*age.Seconds())
 	if projected < last.UsedBytes {
 		return last.UsedBytes
 	}

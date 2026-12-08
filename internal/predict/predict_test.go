@@ -118,7 +118,7 @@ func TestEstimate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := Estimate(tt.samples, tt.threshold, tt.now, tt.maxAge)
+			got := Estimate(tt.samples, tt.threshold, tt.now, tt.maxAge, tt.maxAge)
 
 			if math.Abs(got.VelocityBytesPerSec-tt.wantVelocity) > 1e-6 {
 				t.Errorf("velocity = %v, want %v", got.VelocityBytesPerSec, tt.wantVelocity)
@@ -249,7 +249,7 @@ func TestEstimateDeadReckoning(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := Estimate(tt.samples, tt.threshold, tt.now, tt.maxAge)
+			got := Estimate(tt.samples, tt.threshold, tt.now, tt.maxAge, tt.maxAge)
 
 			if math.Abs(got.VelocityBytesPerSec-tt.wantVelocity) > 1e-6 {
 				t.Errorf("velocity = %v, want %v", got.VelocityBytesPerSec, tt.wantVelocity)
@@ -259,6 +259,110 @@ func TestEstimateDeadReckoning(t *testing.T) {
 			}
 			if got.Quality != tt.wantQuality {
 				t.Errorf("quality = %q, want %q", got.Quality, tt.wantQuality)
+			}
+			if tt.wantTTESet != (got.TimeToThresholdSeconds != nil) {
+				t.Fatalf("TTE set = %v, want %v", got.TimeToThresholdSeconds != nil, tt.wantTTESet)
+			}
+			if tt.wantTTESet && math.Abs(*got.TimeToThresholdSeconds-tt.wantTTE) > 1e-6 {
+				t.Errorf("TTE = %v, want %v", *got.TimeToThresholdSeconds, tt.wantTTE)
+			}
+		})
+	}
+}
+
+// TestEstimateValueAge covers the v2 age definition: the projection age
+// counts from the last value change, not the last fetch, and caps at one
+// sensor refresh. The series ramps then freezes: 0, 10, 20, 30, 30, 30, 30
+// MiB at t=0..60s. The regression slope over the seven samples is exactly
+// 0.5 MiB/s, and the value last changes at t=30s, so the age at now is
+// now-30s while the fetch age is now-60s: the two clocks disagree, which
+// is what separates v2 from v1 (v1 would project 45 MiB at now=90s, v2
+// projects 60 MiB).
+func TestEstimateValueAge(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
+	frozen := []Sample{
+		{at(0), 0}, {at(10), 10 * mib}, {at(20), 20 * mib}, {at(30), 30 * mib},
+		{at(40), 30 * mib}, {at(50), 30 * mib}, {at(60), 30 * mib},
+	}
+
+	tests := []struct {
+		name          string
+		samples       []Sample
+		now           time.Time
+		maxAge        time.Duration
+		cap           time.Duration
+		wantVelocity  float64
+		wantProjected int64
+		wantTTE       float64
+		wantTTESet    bool
+		wantQuality   string
+		wantAge       float64
+	}{
+		{
+			name:          "frozen value ages from its last change",
+			samples:       frozen,
+			now:           at(90),
+			maxAge:        2 * time.Minute,
+			cap:           90 * time.Second,
+			wantVelocity:  0.5 * float64(mib),
+			wantProjected: 60 * mib,
+			wantTTE:       1928,
+			wantTTESet:    true,
+			wantQuality:   QualityOK,
+			wantAge:       60,
+		},
+		{
+			name:          "projection age caps at one sensor refresh",
+			samples:       frozen,
+			now:           at(200),
+			maxAge:        5 * time.Minute,
+			cap:           90 * time.Second,
+			wantVelocity:  0.5 * float64(mib),
+			wantProjected: 75 * mib,
+			wantTTE:       1898,
+			wantTTESet:    true,
+			wantQuality:   QualityOK,
+			wantAge:       90,
+		},
+		{
+			name:          "value older than the stale limit is stale",
+			samples:       frozen,
+			now:           at(400),
+			maxAge:        2 * time.Minute,
+			cap:           90 * time.Second,
+			wantVelocity:  0.5 * float64(mib),
+			wantProjected: 30 * mib,
+			wantQuality:   QualityStale,
+		},
+		{
+			name:          "value never changed ages from the first sample",
+			samples:       []Sample{{at(0), 500 * mib}, {at(10), 500 * mib}, {at(20), 500 * mib}},
+			now:           at(70),
+			maxAge:        2 * time.Minute,
+			cap:           90 * time.Second,
+			wantProjected: 500 * mib,
+			wantQuality:   QualityOK,
+			wantAge:       70,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Estimate(tt.samples, 1<<30, tt.now, tt.maxAge, tt.cap)
+
+			if math.Abs(got.VelocityBytesPerSec-tt.wantVelocity) > 1e-6 {
+				t.Errorf("velocity = %v, want %v", got.VelocityBytesPerSec, tt.wantVelocity)
+			}
+			if got.ProjectedUsageBytes != tt.wantProjected {
+				t.Errorf("projected = %d, want %d", got.ProjectedUsageBytes, tt.wantProjected)
+			}
+			if got.Quality != tt.wantQuality {
+				t.Errorf("quality = %q, want %q", got.Quality, tt.wantQuality)
+			}
+			if math.Abs(got.ProjectionAgeSeconds-tt.wantAge) > 1e-9 {
+				t.Errorf("projection age = %v, want %v", got.ProjectionAgeSeconds, tt.wantAge)
 			}
 			if tt.wantTTESet != (got.TimeToThresholdSeconds != nil) {
 				t.Fatalf("TTE set = %v, want %v", got.TimeToThresholdSeconds != nil, tt.wantTTESet)
@@ -298,7 +402,7 @@ func TestDeadReckoningEscalatesLevel(t *testing.T) {
 	cfg := dca1620Budget(1 << 30)
 
 	t.Run("reading looks normal, projection warns", func(t *testing.T) {
-		est := Estimate([]Sample{{at(0), 800 * mib}, {at(10), 820 * mib}}, 1<<30, at(70), 2*time.Minute)
+		est := Estimate([]Sample{{at(0), 800 * mib}, {at(10), 820 * mib}}, 1<<30, at(70), 2*time.Minute, 2*time.Minute)
 		if est.TimeToThresholdSeconds == nil {
 			t.Fatal("projected TTE must be set")
 		}
@@ -326,7 +430,7 @@ func TestDeadReckoningEscalatesLevel(t *testing.T) {
 	})
 
 	t.Run("projection past the threshold is critical", func(t *testing.T) {
-		est := Estimate([]Sample{{at(0), 480 * mib}, {at(10), 580 * mib}}, 1<<30, at(90), 2*time.Minute)
+		est := Estimate([]Sample{{at(0), 480 * mib}, {at(10), 580 * mib}}, 1<<30, at(90), 2*time.Minute, 2*time.Minute)
 		got := NextLevel(LevelNormal, Risk{
 			UsageBytes:             est.ProjectedUsageBytes,
 			ThresholdBytes:         1 << 30,
@@ -355,10 +459,19 @@ func TestReplaySyntheticFill(t *testing.T) {
 			samples[j] = Sample{Time: base.Add(time.Duration(j) * step), UsedBytes: usage[j]}
 		}
 		now := samples[len(samples)-1].Time
-		est := Estimate(samples, threshold, now, 30*time.Second)
+		est := Estimate(samples, threshold, now, 30*time.Second, 30*time.Second)
 
-		if est.Quality != QualityOK {
-			t.Fatalf("sample %d: quality = %q, want %q", i, est.Quality, QualityOK)
+		// The value last changes at t=30s (the 300MiB step). With a 30s
+		// stale limit the estimate is ok while the value is fresh and
+		// stale once the value has sat unchanged for longer than the
+		// limit: the flat tail is a stale value, not a fresh flat
+		// reading. Either way it must report no TTE.
+		wantQuality := QualityOK
+		if i >= 7 {
+			wantQuality = QualityStale
+		}
+		if est.Quality != wantQuality {
+			t.Fatalf("sample %d: quality = %q, want %q", i, est.Quality, wantQuality)
 		}
 		if i <= 3 {
 			if est.TimeToThresholdSeconds == nil {
