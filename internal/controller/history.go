@@ -25,8 +25,14 @@ import (
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 )
 
-// maxSamples bounds per-Pod history: 20 samples is ~3-4 minutes at 10-11s.
-const maxSamples = 20
+// maxSamples bounds per-Pod history: 80 samples spans at least two sensor
+// steps (~90s each) at the 5s poll, so the step-rate estimator can see the
+// last two value changes; at the 10s poll it is ~13 minutes, but only the
+// newest window and the last two changes are ever read, so the extra
+// history is inert. 20 samples spanned ~100s at 5s poll, which is barely
+// one step: the previous change had usually fallen out of history and the
+// step rate was undefined exactly when it was needed.
+const maxSamples = 80
 
 // sampleStore keeps a rolling window per Pod UID. Keying by UID is what keeps
 // a replaced Pod from inheriting its predecessor's history.

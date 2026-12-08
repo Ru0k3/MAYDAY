@@ -45,30 +45,38 @@ const (
 )
 
 // Estimate computes the shipped estimator: algorithm C (least-squares slope
-// over the six-interval window) plus the burst check. C won the Section 6.2
-// trace comparison; see docs/BUILD-NOTES.md, step 10. thresholdBytes <= 0
-// leaves the TTE unknown. maxAge <= 0 disables the stale check.
+// over the six-interval window) plus the burst check, plus the step rate
+// (v3). C won the Section 6.2 trace comparison; see docs/BUILD-NOTES.md,
+// step 10. The window alone cannot carry a fill across the sensor step:
+// usedBytes moves in jumps about a refresh apart, so between jumps the
+// six-interval slope dilutes toward zero and the projection dies (v2 live
+// run: 9.2 MB/s at the step poll, 1.65 MB/s one poll later, Warning never
+// reached). The step rate is the rate between the last two value changes,
+// held until the next change arrives, so the fill rate survives the ~90s
+// value lag. It is the max of the two velocities, never below the window
+// slope, so the burst response and the smoothing are kept. thresholdBytes
+// <= 0 leaves the TTE unknown. maxAge <= 0 disables the stale check.
 // projectionCap <= 0 means no cap: the projection uses the full value age.
 // The controller passes the sensor refresh (90s) as the cap, so a value
 // that has sat unchanged for longer than one refresh is carried forward
 // at most one refresh, not indefinitely.
 func Estimate(samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
-	return estimate(AlgorithmRegression, samples, thresholdBytes, now, maxAge, projectionCap, true)
+	return estimate(AlgorithmRegression, samples, thresholdBytes, now, maxAge, projectionCap, true, true)
 }
 
 // EstimateWith computes one algorithm without the burst check, so the trace
 // harness can compare the five on equal terms.
 func EstimateWith(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
-	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, false)
+	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, false, false)
 }
 
 // EstimateWithBurst is EstimateWith plus the Section 6.2 last-interval check,
 // so the harness can score each algorithm's burst response on equal terms.
 func EstimateWithBurst(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
-	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, true)
+	return estimate(alg, samples, thresholdBytes, now, maxAge, projectionCap, true, false)
 }
 
-func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration, burst bool) Result {
+func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration, burst, step bool) Result {
 	est := Result{SampleCount: len(samples), Quality: QualityInsufficient}
 	if len(samples) == 0 {
 		return est
@@ -90,6 +98,19 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 	}
 	if burst {
 		velocity = burstSlope(velocity, samples)
+	}
+	// The step rate is the fill rate the sensor value has actually been
+	// moving at, and it is held until the next change arrives. The window
+	// slope is a fit over the newest 30s at 5s poll, shorter than one
+	// sensor step, so it reads a jump diluted and then forgets it; the
+	// step rate does not decay between jumps. It only raises the
+	// velocity, never lowers it, so a fresh burst still wins on its poll
+	// and the smoothing is kept. With fewer than two value changes it is
+	// undefined and the window slope stands alone.
+	if step {
+		if stepRate, ok := stepVelocity(window); ok && stepRate > velocity {
+			velocity = stepRate
+		}
 	}
 	est.VelocityBytesPerSec = velocity
 
@@ -116,6 +137,33 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 	est.ProjectionAgeSeconds = age.Seconds()
 	est.ProjectedUsageBytes = project(velocity, last, age)
 	return withTTE(est, thresholdBytes)
+}
+
+// stepVelocity is the fill rate between the last two value changes: the
+// growth between the two most recent step endpoints divided by the time
+// between them. The sensor value moves in steps about a refresh apart, so
+// this is the rate the value has been moving at, and it stays valid until
+// the next change arrives — unlike a window slope, it does not decay while
+// the value sits flat. It needs two changes in retained history; with
+// fewer, it reports not-ok. On smooth data, where the value changes every
+// poll, it is the consecutive slope. Samples must be in time order with
+// strictly advancing timestamps; the scan is by slice position.
+func stepVelocity(samples []Sample) (float64, bool) {
+	latest := -1
+	for i := len(samples) - 1; i > 0; i-- {
+		if samples[i].UsedBytes != samples[i-1].UsedBytes {
+			if latest < 0 {
+				latest = i
+				continue
+			}
+			delta := samples[latest].Time.Sub(samples[i].Time).Seconds()
+			if delta <= 0 {
+				return 0, false
+			}
+			return float64(samples[latest].UsedBytes-samples[i].UsedBytes) / delta, true
+		}
+	}
+	return 0, false
 }
 
 // lastValueChange returns the time of the newest sample whose value differs

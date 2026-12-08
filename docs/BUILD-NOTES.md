@@ -336,6 +336,75 @@ Two defects found on the laptop live run, both fixed here:
   `ProjectionAgeSeconds`, the capped age actually used. Tests build a
   value-change history (ramp-then-freeze), not just fetch times.
 
+  Live re-run (laptop cluster, 9 Dec 2026, v2 patch at `7eab311`):
+  the loop fix verified — exactly 1 status write per 5s poll, 33 writes
+  across ~165s, zero etcd "database is locked" errors (v1 did 59 writes
+  in one second). But Warning did not fire: Normal -> Notice at
+  19:23:01, Notice -> Normal at 19:23:06. At the step poll the reading
+  was 612,433,920 B with velocity 9,227,468.8 B/s, reading TTE 49.99s
+  and projected TTE 49.69s against the 47.11s warning line (age 0.3s;
+  the crossing needed 2.88s of age). One poll later the velocity
+  collapsed to 1.65 MB/s and the projected TTE jumped to ~275s. The v1
+  "Warning on projection" is therefore a loop artifact: rapid
+  reconciles walked `now` ~2.9s past a fixed sample, inflating the age
+  until the projection crossed. It does not evidence the 90s blind-spot
+  fix. Root cause, not a tuning miss: the six-interval regression
+  window is 30s at 5s poll, shorter than one sensor step (~90s), so a
+  single jump is diluted across the window and then forgotten, and the
+  burst check only covers the poll where the jump is the last interval.
+
+### Dead reckoning v3 (fix/dead-reckoning, on top of v2)
+
+The velocity now matches the sensor step. The shipped estimator takes
+the max of the window slope (regression + burst check, as before) and
+the step rate: the growth between the last two value changes divided
+by the time between them, held constant until the next change arrives.
+On step-shaped data that is the rate the value has actually been
+moving at; on smooth data, where the value changes every poll, it is
+the consecutive slope. With fewer than two value changes it is
+undefined and the window slope stands alone, so a single step still
+reports no Warning — the v2 live run's single-step outcome is
+unchanged, and correctly so, since that Pod had stopped filling. The
+step rate applies only in the shipped `Estimate` path; the trace
+harness (`EstimateWith`, `EstimateWithBurst`) is unchanged, so the
+Section 6.2 comparison still covers the five smoothing algorithms and
+nothing in it was re-baselined. The shipped velocity is the comparison
+winner plus the step rate, because the live sensor is step-shaped and
+the traces are smooth 1s recordings — the two need different velocity
+sources, and the docs say so here rather than pretending one number
+covers both.
+
+Why not lengthen the window to ~180s instead: the window is counted
+in intervals, so spanning a fixed time needs time-based windowing at
+both poll rates; it would break the pinned six-interval behavior
+(`TestWindowIgnoresOlderHistory`: an old fast segment must not leak),
+slow stop detection to the window length, and still read about half
+the true rate between the first two jumps (one jump diluted across
+180s). The step rate is one helper plus a max, and it reads the true
+rate from the first pair of jumps.
+
+Retention follows the estimator: `maxSamples` goes 20 -> 80, so two
+value changes ~90s apart survive at the 5s poll (20 samples span
+~100s, barely one step — the previous change had usually fallen out
+and the step rate was undefined exactly when it was needed). At the
+10s poll 80 samples is ~13 minutes, but only the newest window and
+the last two changes are ever read, so the extra history is inert.
+The stale check still bounds the hold: a held rate can drive a
+projection only while the value is fresher than maxAge (90s + 2 polls
+live); past that the estimate is stale and no projection is made.
+
+Replay numbers (unit tests, not a live run): a sustained fill stepping
+180 MiB every 90s at 2 MiB/s, 5s polls — at t=150s the reading is 824
+MiB, reading TTE 100s (Normal), projected 944 MiB, projected TTE 40s
+(Warning on projection, Normal on reading); the regression-only
+velocity on the same samples is 0. `TestEstimateValueAge` now reads
+the true 1 MiB/s ramp rate instead of the diluted 0.5 MiB/s regression
+(90 MiB projected at now=90s, TTE 934s; capped at 120 MiB, TTE 904s).
+`TestReplaySyntheticFill` holds 10 MiB/s through the flat tail (TTE
+62.4/52.4/42.4s at i=4,5,6) and ends by staleness, not by the window
+emptying. Live check still to do on the laptop: a sustained fill, not
+a single step.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default

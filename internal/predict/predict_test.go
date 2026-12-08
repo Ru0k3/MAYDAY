@@ -273,11 +273,13 @@ func TestEstimateDeadReckoning(t *testing.T) {
 // TestEstimateValueAge covers the v2 age definition: the projection age
 // counts from the last value change, not the last fetch, and caps at one
 // sensor refresh. The series ramps then freezes: 0, 10, 20, 30, 30, 30, 30
-// MiB at t=0..60s. The regression slope over the seven samples is exactly
-// 0.5 MiB/s, and the value last changes at t=30s, so the age at now is
+// MiB at t=0..60s. The value last changes at t=30s, so the age at now is
 // now-30s while the fetch age is now-60s: the two clocks disagree, which
 // is what separates v2 from v1 (v1 would project 45 MiB at now=90s, v2
-// projects 60 MiB).
+// projects 60 MiB). The velocity is the v3 step rate: the ramp ran at
+// 1 MiB/s (10 MiB per 10s step), while the regression over the seven
+// samples dilutes it to 0.5 MiB/s by averaging the ramp with the flat
+// tail. The step rate recovers the true ramp rate and holds it.
 func TestEstimateValueAge(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -306,9 +308,9 @@ func TestEstimateValueAge(t *testing.T) {
 			now:           at(90),
 			maxAge:        2 * time.Minute,
 			cap:           90 * time.Second,
-			wantVelocity:  0.5 * float64(mib),
-			wantProjected: 60 * mib,
-			wantTTE:       1928,
+			wantVelocity:  1.0 * float64(mib),
+			wantProjected: 90 * mib,
+			wantTTE:       934,
 			wantTTESet:    true,
 			wantQuality:   QualityOK,
 			wantAge:       60,
@@ -319,9 +321,9 @@ func TestEstimateValueAge(t *testing.T) {
 			now:           at(200),
 			maxAge:        5 * time.Minute,
 			cap:           90 * time.Second,
-			wantVelocity:  0.5 * float64(mib),
-			wantProjected: 75 * mib,
-			wantTTE:       1898,
+			wantVelocity:  1.0 * float64(mib),
+			wantProjected: 120 * mib,
+			wantTTE:       904,
 			wantTTESet:    true,
 			wantQuality:   QualityOK,
 			wantAge:       90,
@@ -332,7 +334,7 @@ func TestEstimateValueAge(t *testing.T) {
 			now:           at(400),
 			maxAge:        2 * time.Minute,
 			cap:           90 * time.Second,
-			wantVelocity:  0.5 * float64(mib),
+			wantVelocity:  1.0 * float64(mib),
 			wantProjected: 30 * mib,
 			wantQuality:   QualityStale,
 		},
@@ -443,9 +445,94 @@ func TestDeadReckoningEscalatesLevel(t *testing.T) {
 	})
 }
 
-// TestReplaySyntheticFill replays a synthetic fill sample by sample. The flat
-// tail is long enough to empty the six-interval window, so the shipped
-// estimator must report no TTE once the growth has left the window.
+// TestSustainedFillProjectionBridgesWarning replays the v2 live-run
+// failure shape with a sustained fill instead of a single step: the value
+// steps every 90s (the sensor refresh) at a steady 2 MiB/s, 5s polls. At
+// t=150s the reading is 824 MiB against a 1 GiB threshold — reading TTE
+// 100s, Normal — while the projection, 60s of age at the held 2 MiB/s
+// step rate, reaches 944 MiB and TTE 40s, inside the Warning band. v2's
+// window slope is zero here (the newest 30s are flat), so without the
+// step rate the level stays Normal; that is the exact gap v3 closes.
+func TestSustainedFillProjectionBridgesWarning(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	threshold := int64(1 << 30)
+	cfg := dca1620Budget(threshold)
+
+	// 5s polls from t=-90s to t=150s. The value steps 180 MiB every 90s:
+	// 464 MiB until t=0, 644 MiB until t=90, 824 MiB after.
+	var samples []Sample
+	for s := -90; s <= 150; s += 5 {
+		used := 464 * mib
+		if s >= 0 {
+			used = 644 * mib
+		}
+		if s >= 90 {
+			used = 824 * mib
+		}
+		samples = append(samples, Sample{Time: base.Add(time.Duration(s) * time.Second), UsedBytes: used})
+	}
+	now := base.Add(150 * time.Second)
+	est := Estimate(samples, threshold, now, 2*time.Minute, 90*time.Second)
+
+	if math.Abs(est.VelocityBytesPerSec-2*float64(mib)) > 1e-6 {
+		t.Fatalf("velocity = %v, want the held 2 MiB/s step rate", est.VelocityBytesPerSec)
+	}
+	if est.ProjectedUsageBytes != 944*mib {
+		t.Fatalf("projected = %d, want %d", est.ProjectedUsageBytes, 944*mib)
+	}
+	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-40) > 1e-6 {
+		t.Fatalf("projected TTE = %v, want 40", est.TimeToThresholdSeconds)
+	}
+	if est.Quality != QualityOK {
+		t.Fatalf("quality = %q, want ok", est.Quality)
+	}
+	if math.Abs(est.ProjectionAgeSeconds-60) > 1e-9 {
+		t.Fatalf("projection age = %v, want 60", est.ProjectionAgeSeconds)
+	}
+
+	// The level on the projection is Warning; on the reading alone it is
+	// Normal (reading TTE 100s, past twice the 47.11s warning budget).
+	got := NextLevel(LevelNormal, Risk{
+		UsageBytes:             est.ProjectedUsageBytes,
+		ThresholdBytes:         threshold,
+		TimeToThresholdSeconds: est.TimeToThresholdSeconds,
+		Quality:                est.Quality,
+	}, cfg)
+	if got != LevelWarning {
+		t.Errorf("level on projected usage = %s, want %s", got, LevelWarning)
+	}
+	readingTTE := 100.0
+	got = NextLevel(LevelNormal, Risk{
+		UsageBytes:             824 * mib,
+		ThresholdBytes:         threshold,
+		TimeToThresholdSeconds: &readingTTE,
+		Quality:                QualityOK,
+	}, cfg)
+	if got != LevelNormal {
+		t.Errorf("level on reading alone = %s, want %s", got, LevelNormal)
+	}
+
+	// v2's window slope on the same samples is zero: the newest 30s are
+	// flat, so without the step rate there is no TTE and no Warning.
+	regression := EstimateWith(AlgorithmRegression, samples, threshold, now, 2*time.Minute, 90*time.Second)
+	if regression.VelocityBytesPerSec != 0 {
+		t.Errorf("regression-only velocity = %v, want 0 (flat 30s window)", regression.VelocityBytesPerSec)
+	}
+	if regression.TimeToThresholdSeconds != nil {
+		t.Errorf("regression-only TTE = %v, want unknown", *regression.TimeToThresholdSeconds)
+	}
+}
+
+// TestReplaySyntheticFill replays a synthetic fill sample by sample. The
+// ramp runs at 10 MiB/s (100 MiB per 10s step) and then the value freezes
+// at 300 MiB. While the value is fresh, the v3 step rate holds the ramp
+// rate through the flat tail — the velocity stays 10 MiB/s and the TTE
+// keeps falling — where v2's window slope diluted toward zero once the
+// jump left the six-interval window. The flat tail ends by staleness,
+// not by the window emptying: the value last changes at t=30s, and with
+// a 30s stale limit the estimate is stale once the value has sat
+// unchanged for longer than the limit.
 func TestReplaySyntheticFill(t *testing.T) {
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	step := 10 * time.Second
@@ -473,7 +560,7 @@ func TestReplaySyntheticFill(t *testing.T) {
 		if est.Quality != wantQuality {
 			t.Fatalf("sample %d: quality = %q, want %q", i, est.Quality, wantQuality)
 		}
-		if i <= 3 {
+		if i <= 6 {
 			if est.TimeToThresholdSeconds == nil {
 				t.Fatalf("sample %d: filling trace must have a TTE", i)
 			}
@@ -481,6 +568,18 @@ func TestReplaySyntheticFill(t *testing.T) {
 				t.Errorf("sample %d: TTE %v did not fall from %v", i, *est.TimeToThresholdSeconds, previousTTE)
 			}
 			previousTTE = *est.TimeToThresholdSeconds
+		}
+		// While the value is fresh, the step rate holds the 10 MiB/s
+		// ramp rate through the flat tail: at i=4, 5, 6 the projected
+		// TTE is (1024-300-10*age)/10 with age 10, 20, 30s.
+		if i >= 4 && i <= 6 {
+			if math.Abs(est.VelocityBytesPerSec-float64(10<<20)) > 1e-6 {
+				t.Errorf("sample %d: velocity = %v, want the held 10 MiB/s step rate", i, est.VelocityBytesPerSec)
+			}
+			wantTTE := (float64(threshold) - float64(300<<20) - float64(10<<20)*float64((i-3)*10)) / float64(10<<20)
+			if math.Abs(*est.TimeToThresholdSeconds-wantTTE) > 1e-6 {
+				t.Errorf("sample %d: TTE = %v, want %v", i, *est.TimeToThresholdSeconds, wantTTE)
+			}
 		}
 		if i == len(usage)-1 && est.TimeToThresholdSeconds != nil {
 			t.Errorf("flat tail must have no TTE, got %v", *est.TimeToThresholdSeconds)
