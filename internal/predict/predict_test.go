@@ -639,12 +639,14 @@ func TestBurstIsSensorStep(t *testing.T) {
 // step rate is 1 MiB/s, the predicted jump is 90 MiB, the actual jump
 // is 90 MiB, so it is a sensor step and the burst check must not fire.
 // Without v4 the burst rate (90 MiB / 5s = 18 MiB/s) collapses the TTE
-// to ~7s and the level skips straight to Critical; with v4 the velocity
-// is the regression slope (~1.93 MiB/s), TTE ~69s, Notice. At t=360s,
-// 90s after the last change, the held step rate projects 890 MiB to 980
-// MiB, TTE 44s — Warning on projection while the reading TTE (134s) is
-// still Normal. The v3 test already covers the quiet-poll crossing;
-// this test pins the jump poll, where v4 changes the answer.
+// to ~7s and the level skips straight to Critical. v6 caps the slope
+// too: the regression slope (~1.93 MiB/s, TTE ~69s, Notice) is the same
+// inflation, only smaller than the burst, so the velocity is the step
+// rate (1 MiB/s), TTE 134s, Normal. At t=360s, 90s after the last
+// change, the held step rate projects 890 MiB to 980 MiB, TTE 44s —
+// Warning on projection while the reading TTE (134s) is still Normal.
+// The v3 test already covers the quiet-poll crossing; this test pins
+// the jump poll, where v4 changes the answer and v6 changes it again.
 func TestSustainedFillSensorStepDoesNotBurst(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -669,24 +671,32 @@ func TestSustainedFillSensorStepDoesNotBurst(t *testing.T) {
 		return samples
 	}
 
-	// At the step poll the velocity must be the regression slope, not the
-	// burst rate: the jump is a sensor step, so the burst check is
-	// suppressed and the step rate (1 MiB/s) is below the regression.
+	// At the step poll the velocity must be the step rate, not the
+	// regression slope: the jump is a sensor step, so v6 caps the slope
+	// at the step rate (1 MiB/s). The step rate is the true rate: TTE
+	// 134s, Normal.
 	jump := series(270)
 	now := base.Add(270 * time.Second)
 	est := Estimate(jump, threshold, now, 2*time.Minute, 90*time.Second)
-	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
-	if est.VelocityBytesPerSec != regression.VelocityBytesPerSec {
-		t.Errorf("velocity = %v, want the regression-only velocity %v (burst suppressed)", est.VelocityBytesPerSec, regression.VelocityBytesPerSec)
+	if math.Abs(est.VelocityBytesPerSec-1.0*float64(mib)) > 1e-6 {
+		t.Errorf("velocity = %v, want the 1 MiB/s step rate (slope capped)", est.VelocityBytesPerSec)
 	}
 	if est.VelocityBytesPerSec >= 18*float64(mib) {
 		t.Errorf("velocity = %v, must stay below the 18 MiB/s burst rate", est.VelocityBytesPerSec)
 	}
-	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-1876.0/27.0) > 0.01 {
-		t.Errorf("TTE = %v, want ~69.48s", est.TimeToThresholdSeconds)
+	if est.TimeToThresholdSeconds == nil {
+		t.Errorf("TTE must be set")
+	} else if math.Abs(*est.TimeToThresholdSeconds-134) > 0.01 {
+		t.Errorf("TTE = %v, want 134s", *est.TimeToThresholdSeconds)
 	}
-	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNotice {
-		t.Errorf("level at the step poll = %s, want %s", got, LevelNotice)
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
+		t.Errorf("level at the step poll = %s, want %s", got, LevelNormal)
+	}
+	// Contrast: v5 left the regression slope standing here (~1.93 MiB/s,
+	// TTE ~69s, Notice) — that is the inflation v6 caps.
+	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-27.0/14.0*float64(mib)) > 1e-6 {
+		t.Errorf("regression-only velocity = %v, want ~1.93 MiB/s", regression.VelocityBytesPerSec)
 	}
 	// Contrast: the unmodified burst check (harness) reads the same jump
 	// as 18 MiB/s — that is what v4 suppresses.
@@ -726,12 +736,14 @@ func TestSustainedFillSensorStepDoesNotBurst(t *testing.T) {
 // skips straight to Critical. With v5 the prior rate comes from the first
 // observed value to the first change over one refresh (1 MiB/s), the
 // predicted jump is 180 MiB, the actual jump is 90 MiB, so it is a sensor
-// step and the burst check must not fire: the velocity is the regression
-// slope (~1.93 MiB/s), TTE ~116s, Normal. At t=360s, 90s after the last
-// change, the held step rate projects 890 MiB to 980 MiB, TTE 44s —
-// Warning on projection while the reading TTE (134s) is still Normal.
-// The v4 test already covers the t=270s step poll and the t=360s
-// crossing; this test pins the jump poll where v5 changes the answer.
+// step and the burst check must not fire. v6 caps the slope too: the
+// velocity is the step rate (1 MiB/s), TTE 224s, Normal — not the
+// regression slope (~1.93 MiB/s, TTE ~116s) v5 left standing. At t=360s,
+// 90s after the last change, the held step rate projects 890 MiB to 980
+// MiB, TTE 44s — Warning on projection while the reading TTE (134s) is
+// still Normal. The v4 test already covers the t=270s step poll and the
+// t=360s crossing; this test pins the jump poll where v5 changes the
+// answer and v6 changes it again.
 func TestSustainedFillSecondJumpDoesNotBurst(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -756,23 +768,31 @@ func TestSustainedFillSecondJumpDoesNotBurst(t *testing.T) {
 		return samples
 	}
 
-	// At the second step poll the velocity must be the regression slope,
-	// not the burst rate: with two changes v5 suppresses the burst.
+	// At the second step poll the velocity must be the step rate, not the
+	// regression slope: with two changes v5 suppresses the burst, and v6
+	// caps the slope at the step rate (1 MiB/s). TTE 224s, Normal.
 	jump := series(180)
 	now := base.Add(180 * time.Second)
 	est := Estimate(jump, threshold, now, 2*time.Minute, 90*time.Second)
-	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
-	if est.VelocityBytesPerSec != regression.VelocityBytesPerSec {
-		t.Errorf("velocity = %v, want the regression-only velocity %v (burst suppressed)", est.VelocityBytesPerSec, regression.VelocityBytesPerSec)
+	if math.Abs(est.VelocityBytesPerSec-1.0*float64(mib)) > 1e-6 {
+		t.Errorf("velocity = %v, want the 1 MiB/s step rate (slope capped)", est.VelocityBytesPerSec)
 	}
 	if est.VelocityBytesPerSec >= 18*float64(mib) {
 		t.Errorf("velocity = %v, must stay below the 18 MiB/s burst rate", est.VelocityBytesPerSec)
 	}
-	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-3136.0/27.0) > 0.01 {
-		t.Errorf("TTE = %v, want ~116.15s", *est.TimeToThresholdSeconds)
+	if est.TimeToThresholdSeconds == nil {
+		t.Errorf("TTE must be set")
+	} else if math.Abs(*est.TimeToThresholdSeconds-224) > 0.01 {
+		t.Errorf("TTE = %v, want 224s", *est.TimeToThresholdSeconds)
 	}
 	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
 		t.Errorf("level at the second step poll = %s, want %s", got, LevelNormal)
+	}
+	// Contrast: v5 left the regression slope standing here (~1.93 MiB/s,
+	// TTE ~116s) — that is the inflation v6 caps.
+	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-27.0/14.0*float64(mib)) > 1e-6 {
+		t.Errorf("regression-only velocity = %v, want ~1.93 MiB/s", regression.VelocityBytesPerSec)
 	}
 	// Contrast: the unmodified burst check (harness) reads the same jump
 	// as 18 MiB/s — that is what v5 suppresses.
@@ -814,9 +834,11 @@ func TestSustainedFillSecondJumpDoesNotBurst(t *testing.T) {
 // while the step rate gave reading TTE ~900s and projected TTE ~867s,
 // both Normal. With v5 the prior rate is the first jump over one refresh
 // (85,721,088 B / 90s), the predicted jump is about 192 MB, the actual
-// jump is 85,721,088 B, so it is a sensor step: the velocity is the
-// regression slope, the level stays Normal, and 90s later the held step
-// rate carries the projection forward.
+// jump is 85,721,088 B, so it is a sensor step and the burst is
+// suppressed. v6 caps the slope too: the velocity is the step rate
+// (85,721,088 B over 100s on the poll grid, 857,210.88 B/s), TTE
+// ~900.82s, Normal — not the regression slope v5 left standing. 90s
+// later the held step rate carries the projection forward.
 func TestV4LiveRunSecondJumpDoesNotBurst(t *testing.T) {
 	base := time.Date(2026, 12, 9, 3, 39, 8, 0, time.UTC)
 	threshold := int64(1 << 30)
@@ -840,15 +862,25 @@ func TestV4LiveRunSecondJumpDoesNotBurst(t *testing.T) {
 	jump := series(190)
 	now := base.Add(190 * time.Second)
 	est := Estimate(jump, threshold, now, 2*time.Minute, 90*time.Second)
-	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
-	if est.VelocityBytesPerSec != regression.VelocityBytesPerSec {
-		t.Errorf("velocity = %v, want the regression-only velocity %v (burst suppressed)", est.VelocityBytesPerSec, regression.VelocityBytesPerSec)
+	if math.Abs(est.VelocityBytesPerSec-857210.88) > 1e-6 {
+		t.Errorf("velocity = %v, want the 857,210.88 B/s step rate (slope capped)", est.VelocityBytesPerSec)
 	}
 	if est.VelocityBytesPerSec >= 17144217.6 {
 		t.Errorf("velocity = %v, must stay below the 17.1 MB/s burst rate", est.VelocityBytesPerSec)
 	}
+	if est.TimeToThresholdSeconds == nil {
+		t.Errorf("TTE must be set")
+	} else if math.Abs(*est.TimeToThresholdSeconds-900.82) > 0.05 {
+		t.Errorf("TTE = %v, want ~900.82s", *est.TimeToThresholdSeconds)
+	}
 	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
 		t.Errorf("level at the second step poll = %s, want %s", got, LevelNormal)
+	}
+	// Contrast: v5 left the regression slope standing here (~1.84 MB/s)
+	// — that is the inflation v6 caps.
+	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-1836880.4571428571) > 1e-6 {
+		t.Errorf("regression-only velocity = %v, want ~1.84 MB/s", regression.VelocityBytesPerSec)
 	}
 
 	// 90s after the second change the held step rate (85,721,088 B over
@@ -866,6 +898,194 @@ func TestV4LiveRunSecondJumpDoesNotBurst(t *testing.T) {
 	}
 	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
 		t.Errorf("level on projected usage = %s, want %s", got, LevelNormal)
+	}
+}
+
+// TestSlopeDoesNotCollapseTTEAfterStep replays the v5 live-run failure
+// shape with the slope as the culprit: a sustained fill at 1 MiB/s, the
+// value stepping 90 MiB every 90s (5s polls), 620 MiB prefill. The step
+// at t=270s takes the value to 890 MiB. On v5 the regression slope reads
+// the step as a ramp and rises as the step moves through the 30s window
+// — 1.93 MiB/s at the jump poll, 3.21 MiB/s one poll later, 3.86 MiB/s
+// two polls later — so the TTE collapses 69.48s to 36.69s to 24.74s in
+// 10s and the level goes Notice straight to Critical, skipping Warning
+// (the reading TTE is 134s, Normal, the whole time). With v6 the step
+// rate (1 MiB/s) governs from the jump poll: the velocity stays
+// 1 MiB/s, the TTE ticks down 134s, 129s, 124s as the age grows, level
+// Normal, and at t=360s, 90s after the last change, the held step rate
+// projects 890 MiB to 980 MiB, TTE 44s — Warning on projection while
+// the reading TTE (134s) is still Normal. This test pins the jump poll
+// and the two polls after it, where v6 changes the answer.
+func TestSlopeDoesNotCollapseTTEAfterStep(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	threshold := int64(1 << 30)
+	cfg := dca1620Budget(threshold)
+
+	series := func(end int) []Sample {
+		var samples []Sample
+		for s := 0; s <= end; s += 5 {
+			used := 620 * mib
+			if s >= 90 {
+				used = 710 * mib
+			}
+			if s >= 180 {
+				used = 800 * mib
+			}
+			if s >= 270 {
+				used = 890 * mib
+			}
+			samples = append(samples, Sample{Time: base.Add(time.Duration(s) * time.Second), UsedBytes: used})
+		}
+		return samples
+	}
+
+	// At the jump poll and the two polls after it, the velocity must be
+	// the step rate (1 MiB/s) and the level Normal: the slope must not
+	// collapse the TTE while the step moves through the window.
+	for _, tc := range []struct {
+		end      int
+		wantTTE  float64
+		wantProj int64
+	}{
+		{270, 134, 890 * mib},
+		{275, 129, 895 * mib},
+		{280, 124, 900 * mib},
+	} {
+		now := base.Add(time.Duration(tc.end) * time.Second)
+		est := Estimate(series(tc.end), threshold, now, 2*time.Minute, 90*time.Second)
+		if math.Abs(est.VelocityBytesPerSec-1.0*float64(mib)) > 1e-6 {
+			t.Errorf("t=%ds: velocity = %v, want the 1 MiB/s step rate (slope capped)", tc.end, est.VelocityBytesPerSec)
+		}
+		if est.ProjectedUsageBytes != tc.wantProj {
+			t.Errorf("t=%ds: projected = %d, want %d", tc.end, est.ProjectedUsageBytes, tc.wantProj)
+		}
+		if est.TimeToThresholdSeconds == nil {
+			t.Errorf("t=%ds: TTE must be set", tc.end)
+		} else if math.Abs(*est.TimeToThresholdSeconds-tc.wantTTE) > 0.01 {
+			t.Errorf("t=%ds: TTE = %v, want %v", tc.end, *est.TimeToThresholdSeconds, tc.wantTTE)
+		}
+		if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
+			t.Errorf("t=%ds: level = %s, want %s", tc.end, got, LevelNormal)
+		}
+	}
+	// Contrast: on v5 the regression slope at the jump poll is ~1.93
+	// MiB/s and rises to ~3.86 MiB/s two polls later — that is the
+	// inflation v6 caps.
+	regression := EstimateWith(AlgorithmRegression, series(270), threshold, base.Add(270*time.Second), 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-27.0/14.0*float64(mib)) > 1e-6 {
+		t.Errorf("regression-only velocity at the jump poll = %v, want ~1.93 MiB/s", regression.VelocityBytesPerSec)
+	}
+	regression = EstimateWith(AlgorithmRegression, series(280), threshold, base.Add(280*time.Second), 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-27.0/7.0*float64(mib)) > 1e-6 {
+		t.Errorf("regression-only velocity two polls later = %v, want ~3.86 MiB/s", regression.VelocityBytesPerSec)
+	}
+
+	// 90s after the last change the held step rate projects the reading
+	// to Warning while the reading alone is still Normal.
+	quiet := series(360)
+	now := base.Add(360 * time.Second)
+	est := Estimate(quiet, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(est.VelocityBytesPerSec-1.0*float64(mib)) > 1e-6 {
+		t.Errorf("velocity = %v, want the held 1 MiB/s step rate", est.VelocityBytesPerSec)
+	}
+	if est.ProjectedUsageBytes != 980*mib {
+		t.Errorf("projected = %d, want %d", est.ProjectedUsageBytes, 980*mib)
+	}
+	if est.TimeToThresholdSeconds == nil {
+		t.Errorf("TTE must be set")
+	} else if math.Abs(*est.TimeToThresholdSeconds-44) > 1e-6 {
+		t.Errorf("projected TTE = %v, want 44", *est.TimeToThresholdSeconds)
+	}
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelWarning {
+		t.Errorf("level on projected usage = %s, want %s", got, LevelWarning)
+	}
+	readingTTE := 134.0
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: 890 * mib, ThresholdBytes: threshold, TimeToThresholdSeconds: &readingTTE, Quality: QualityOK}, cfg); got != LevelNormal {
+		t.Errorf("level on reading alone = %s, want %s", got, LevelNormal)
+	}
+}
+
+// TestV5LiveRunJump10SlopeDoesNotCollapseTTE replays the v5 live run
+// (9 Dec 2026, manager v19, run 3) with its exact jump size: sustained
+// fill 0.85 MiB/s, 1 GiB limit, 5s poll, prefill 70 MiB, policy after
+// the app was Ready. Jump 10 at 04:33:03Z took the value from 777.2 MB
+// to 875.5 MB, a jump of 98,222,080 B. On v5 the burst was suppressed
+// (the jump is a sensor step) but the regression slope read the step as
+// a ramp and rose 2,104,759 B/s at the jump poll, 3,507,931 B/s one
+// poll later, 4,209,518 B/s two polls later, so the TTE collapsed
+// 93.66s to 50.96s to 36.51s in 10s and the phase went Normal to Notice
+// to Critical, skipping Warning. The series below puts the same jump
+// (98,222,080 B, steps 110s apart, step rate 892,928 B/s) at the third
+// change; the mechanism depends only on the window and the step rate,
+// so three changes reproduce it exactly. With v6 the step rate governs
+// from the jump poll: velocity 892,928 B/s, TTE ticking down 222.10s,
+// 217.10s, 212.10s as the age grows, level Normal throughout.
+func TestV5LiveRunJump10SlopeDoesNotCollapseTTE(t *testing.T) {
+	base := time.Date(2026, 12, 9, 4, 20, 40, 0, time.UTC)
+	threshold := int64(1 << 30)
+	cfg := dca1620Budget(threshold)
+	const jump = int64(98222080)
+
+	series := func(end int) []Sample {
+		var samples []Sample
+		for s := 0; s <= end; s += 5 {
+			used := int64(580755840)
+			if s >= 110 {
+				used = 678977920
+			}
+			if s >= 220 {
+				used = 777200000
+			}
+			if s >= 330 {
+				used = 875422080
+			}
+			samples = append(samples, Sample{Time: base.Add(time.Duration(s) * time.Second), UsedBytes: used})
+		}
+		return samples
+	}
+
+	// The jump size is the live one: 875,422,080 - 777,200,000.
+	if got := int64(875422080) - int64(777200000); got != jump {
+		t.Fatalf("jump size = %d, want %d", got, jump)
+	}
+
+	for _, tc := range []struct {
+		end      int
+		wantTTE  float64
+		wantProj int64
+	}{
+		{330, 222.10, 875422080},
+		{335, 217.10, 879886720},
+		{340, 212.10, 884351360},
+	} {
+		now := base.Add(time.Duration(tc.end) * time.Second)
+		est := Estimate(series(tc.end), threshold, now, 2*time.Minute, 90*time.Second)
+		if math.Abs(est.VelocityBytesPerSec-892928) > 1e-6 {
+			t.Errorf("t=%ds: velocity = %v, want the 892,928 B/s step rate (slope capped)", tc.end, est.VelocityBytesPerSec)
+		}
+		if est.ProjectedUsageBytes != tc.wantProj {
+			t.Errorf("t=%ds: projected = %d, want %d", tc.end, est.ProjectedUsageBytes, tc.wantProj)
+		}
+		if est.TimeToThresholdSeconds == nil {
+			t.Errorf("t=%ds: TTE must be set", tc.end)
+		} else if math.Abs(*est.TimeToThresholdSeconds-tc.wantTTE) > 0.05 {
+			t.Errorf("t=%ds: TTE = %v, want %v", tc.end, *est.TimeToThresholdSeconds, tc.wantTTE)
+		}
+		if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNormal {
+			t.Errorf("t=%ds: level = %s, want %s", tc.end, got, LevelNormal)
+		}
+	}
+	// Contrast: the regression-only slope on the same samples is the
+	// live sequence — 2,104,759 B/s at the jump poll, 4,209,518 B/s two
+	// polls later. That is the inflation v6 caps.
+	regression := EstimateWith(AlgorithmRegression, series(330), threshold, base.Add(330*time.Second), 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-2104759) > 1 {
+		t.Errorf("regression-only velocity at the jump poll = %v, want 2,104,759 B/s", regression.VelocityBytesPerSec)
+	}
+	regression = EstimateWith(AlgorithmRegression, series(340), threshold, base.Add(340*time.Second), 2*time.Minute, 90*time.Second)
+	if math.Abs(regression.VelocityBytesPerSec-4209518) > 1 {
+		t.Errorf("regression-only velocity two polls later = %v, want 4,209,518 B/s", regression.VelocityBytesPerSec)
 	}
 }
 

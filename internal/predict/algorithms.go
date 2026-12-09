@@ -46,7 +46,8 @@ const (
 
 // Estimate computes the shipped estimator: algorithm C (least-squares slope
 // over the six-interval window) plus the burst check, plus the step rate
-// (v3), with the burst check disambiguated by jump history (v4, v5). C won
+// (v3), with the burst check disambiguated by jump history (v4, v5) and
+// the slope capped by the step rate on a sensor step (v6). C won
 // the Section 6.2 trace comparison; see docs/BUILD-NOTES.md, step 10. The window
 // alone cannot carry a fill across the sensor step: usedBytes moves in jumps
 // about a refresh apart, so between jumps the six-interval slope dilutes
@@ -62,6 +63,11 @@ const (
 // stands (safe default). v5 engages the same test one change earlier: with
 // only two changes the prior rate comes from the first observed value to
 // the first change, over one sensor refresh (see burstIsSensorStep).
+// v6: when the most recent change is a sensor step, the step rate governs
+// the velocity outright — the window slope reads the step as a ramp and
+// stays inflated for a few polls while the step moves through the 30s
+// window, so it must not exceed the step rate in that regime. Otherwise
+// the step rate only raises the velocity, never lowers it.
 // thresholdBytes <= 0 leaves the TTE unknown.
 // maxAge <= 0 disables the stale check. projectionCap <= 0 means no cap:
 // the projection uses the full value age. The controller passes the sensor
@@ -124,11 +130,20 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 	// sensor step, so it reads a jump diluted and then forgets it; the
 	// step rate does not decay between jumps. It only raises the
 	// velocity, never lowers it, so a fresh burst still wins on its poll
-	// and the smoothing is kept. With fewer than two value changes it is
-	// undefined and the window slope stands alone.
+	// and the smoothing is kept — except on a sensor step (v6). There the
+	// slope reads the step as a ramp and stays inflated for a few polls
+	// while the step moves through the window (v5 live run: 2.10, then
+	// 3.51, then 4.21 MB/s after one step, TTE collapsing 93.66s to
+	// 36.51s in 10s and skipping Warning), while the step rate is the
+	// true rate, so the step rate governs outright. With fewer than two
+	// value changes it is undefined and the window slope stands alone.
 	if step {
-		if stepRate, ok := stepVelocity(window); ok && stepRate > velocity {
-			velocity = stepRate
+		if stepRate, ok := stepVelocity(window); ok {
+			if latestChangeIsSensorStep(window, projectionCap) {
+				velocity = stepRate
+			} else if stepRate > velocity {
+				velocity = stepRate
+			}
 		}
 	}
 	est.VelocityBytesPerSec = velocity
@@ -195,12 +210,29 @@ func stepVelocity(samples []Sample) (float64, bool) {
 // rate absorbs the jump at the next change.
 const sensorStepTolerance = 2.0
 
-// burstIsSensorStep reports whether the newest jump is the sensor catching
-// up after a refresh rather than a real burst. It compares the jump
-// against the size the established step rate predicts: the rate over the
-// interval ending at the previous change, times the time from the previous
-// change to this one. A jump near the predicted size is a sensor step; a
-// jump far above it is a real burst. With three or more changes the prior
+// newestChanges returns the indices of the newest value changes, newest
+// first, up to n. A change is a sample whose value differs from its
+// predecessor. Samples must be in time order with strictly advancing
+// timestamps; the scan is by slice position.
+func newestChanges(samples []Sample, n int) []int {
+	var changes []int
+	for i := len(samples) - 1; i > 0; i-- {
+		if samples[i].UsedBytes != samples[i-1].UsedBytes {
+			changes = append(changes, i)
+			if len(changes) == n {
+				break
+			}
+		}
+	}
+	return changes
+}
+
+// changeIsSensorStep reports whether the newest change in changes is a
+// sensor step: its jump is near the size the established step rate
+// predicts over the time since the previous change. changes must be the
+// newest change indices, newest first, from newestChanges, with at least
+// two entries. A jump near the predicted size is a sensor step; a jump
+// far above it is a real burst. With three or more changes the prior
 // rate is the rate between the two changes before the newest one (v4).
 // With only two changes there is no change before the previous one, so
 // the prior interval runs from the first observed value to the previous
@@ -212,31 +244,15 @@ const sensorStepTolerance = 2.0
 // it would read a steady fill as tens of MB/s and let a real burst
 // through. refresh is the sensor refresh (the projection cap the
 // controller passes); with no refresh given there is no sound prior rate
-// for the two-change case, so the burst stands (safe default). With fewer
-// than two changes there is no prior interval at all, so the burst
-// stands. Samples must be in time order with strictly advancing
-// timestamps; the scan is by slice position.
-func burstIsSensorStep(samples []Sample, refresh time.Duration) bool {
-	// Change points, newest first. A change is a sample whose value
-	// differs from its predecessor.
-	var changes []int
-	for i := len(samples) - 1; i > 0; i-- {
-		if samples[i].UsedBytes != samples[i-1].UsedBytes {
-			changes = append(changes, i)
-			if len(changes) == 3 {
-				break
-			}
-		}
-	}
+// for the two-change case, so it reports false and the burst stands
+// (safe default). With fewer than two changes there is no prior interval
+// at all, so it reports false. Samples must be in time order with
+// strictly advancing timestamps.
+func changeIsSensorStep(samples []Sample, changes []int, refresh time.Duration) bool {
 	if len(changes) < 2 {
 		return false
 	}
 	latest, previous := changes[0], changes[1]
-	// The newest jump must be on the latest sample: an older jump is not
-	// what the burst check is reading.
-	if latest != len(samples)-1 {
-		return false
-	}
 	var priorRate float64
 	if len(changes) == 3 {
 		before := changes[2]
@@ -267,6 +283,37 @@ func burstIsSensorStep(samples []Sample, refresh time.Duration) bool {
 		return false
 	}
 	return actual <= sensorStepTolerance*priorRate*elapsed
+}
+
+// burstIsSensorStep reports whether the newest jump is the sensor catching
+// up after a refresh rather than a real burst. It is changeIsSensorStep
+// plus one condition: the newest jump must be on the latest sample, an
+// older jump is not what the burst check is reading.
+func burstIsSensorStep(samples []Sample, refresh time.Duration) bool {
+	changes := newestChanges(samples, 3)
+	if len(changes) < 2 {
+		return false
+	}
+	// The newest jump must be on the latest sample: an older jump is not
+	// what the burst check is reading.
+	if changes[0] != len(samples)-1 {
+		return false
+	}
+	return changeIsSensorStep(samples, changes, refresh)
+}
+
+// latestChangeIsSensorStep reports whether the most recent change in
+// retained history is a sensor step, whenever it happened. v6: the window
+// slope stays inflated for a few polls after a step — the step moves
+// through the 30s window and the least-squares slope rises as it
+// approaches the centre — so the verdict must cover the change even
+// after the value has gone flat again, not only on the poll the change
+// lands. Unlike burstIsSensorStep it does not require the change to be
+// on the latest sample, because the slope reads the step for as long as
+// the step is inside the window. With fewer than two changes there is
+// no prior interval, so it reports false and the current max() stands.
+func latestChangeIsSensorStep(samples []Sample, refresh time.Duration) bool {
+	return changeIsSensorStep(samples, newestChanges(samples, 3), refresh)
 }
 
 // lastValueChange returns the time of the newest sample whose value differs

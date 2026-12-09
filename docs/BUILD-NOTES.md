@@ -569,6 +569,79 @@ Notice instead. The projection still warns first; report the actual
 step values and the reading level at the crossing rather than forcing
 the recipe.
 
+### Dead reckoning v6 (fix/dead-reckoning, on top of v5)
+
+The v5 live run on InstaBox (9 Dec 2026, manager v19, run 3,
+sustained fill 0.85 MiB/s, 1 GiB limit, 5s poll, prefill 70 MiB,
+policy after the app was Ready) showed the v5 burst suppression
+works live — jumps 2-9 all suppressed, velocities 0.88-2.07 MB/s,
+TTE ticking down ~5s per poll as the age grew, exactly as designed
+— but the criterion was still not met. Jump 10 at 04:33:03Z:
+777.2 MB -> 875.5 MB (+98,222,080 B). At the jump poll the slope
+was 2,104,759 B/s, TTE 93.66s, Notice. One poll later the slope was
+3,507,931 B/s, TTE 50.96s, Notice. Two polls later it was
+4,209,518 B/s, TTE 36.51s, Critical at 04:33:13Z. Phase went Normal
+-> Notice -> Critical, skipping Warning. Runs 1-2: run 1 was invalid
+(policy applied before the first refresh, so the prefill was not in
+the first sample); run 2 fired Warning on the burst at jump 1
+(sensor period ~111s, only 1 change, so the suppression could not
+engage). The loop fix holds on v19 (~1 status write per poll).
+
+Root cause: the 6-interval/30s window is shorter than the ~60-110s
+sensor period, so a step inside the window reads as a steep slope,
+and the slope (via max()) beats the true step rate (0.85 MiB/s).
+The slope rises as the step moves toward the centre of the window:
+for a step of size J in a 7-sample window the least-squares slope is
+105J/4900 at the jump poll, 175J/4900 one poll later, 210J/4900 two
+polls later — the live 2.10, 3.51, 4.21 MB/s exactly. The TTE fell
+~14.5s in a single 5s poll.
+
+Fix: when the most recent change is a sensor step, the velocity is
+the step rate — the slope (and the burst) must not exceed it in that
+regime; otherwise the current max() stands. The verdict comes from
+the v4/v5 detector, factored so both verdicts share the comparison
+(newestChanges + changeIsSensorStep; burstIsSensorStep keeps its
+latest-sample requirement, behaviour unchanged). The verdict must
+cover the change even after the value has gone flat again, because
+the slope reads the step for as long as it is inside the window. A
+genuine burst still goes Critical: the detector returns false, so
+max() stands. On smooth data the detector fires and the velocity
+becomes the step rate, which is the consecutive slope there; on
+steady smooth data that is the same as the regression, and when the
+data is noisy the detector returns false and the regression
+smoothing is retained.
+
+Replay numbers (unit tests, not a live run): (a) a sustained fill at
+1 MiB/s, stepping 90 MiB every 90s, 620 MiB prefill — at the t=270s
+step poll and the two polls after it, the velocity is the step rate
+(1 MiB/s), TTE 134s, 129s, 124s, Normal; on v5 code the slope gives
+1.93, 3.21, 3.86 MiB/s, TTE 69.48s, 36.69s, 24.74s, Notice ->
+Critical -> Critical, skipping Warning. At t=360s the held step
+rate projects 890 MiB to 980 MiB, TTE 44s, Warning on projection
+while the reading TTE (134s) is still Normal. (b) The v5 live run
+jump 10 replayed with its exact jump size (98,222,080 B, steps
+110s apart, step rate 892,928 B/s): at the jump poll and the two
+polls after it the velocity is the step rate, TTE 222.10s, 217.10s,
+212.10s, Normal; the regression-only slope on the same samples is
+the live sequence 2,104,759 B/s at the jump poll, 4,209,518 B/s two
+polls later. (c) Genuine bursts still Critical promptly, including
+an early one (59 MiB/s, TTE ~9.90s at the second jump; the v4 burst
+replay still passes at 59 MiB/s, TTE ~8.37s). The sensor-step
+replays fail on v5 code (gate reverted) and pass on v6; the burst
+replays pass on both. Three existing tests updated: the v4/v5
+step-poll assertions now pin the step rate instead of the regression
+slope — same strictness, new correct values, with the v5 regression
+kept as a contrast. Two new replay tests added.
+
+Live check (InstaBox, sustained fill) — recipe unchanged from v5:
+policy after the app is Ready, prefill 70 MiB, fill 0.85 MiB/s.
+Expected: jump 1 Notice, jumps 2+ suppressed, Warning on
+projection at reading ~911-920 MiB, about 16 minutes in, reading
+TTE ~122-132s (Normal). Jump 1 remains a coin flip by design (no
+history, so the burst stands; Notice vs Warning depends on the
+sensor period) — not a defect; the criterion is about the
+projection, which is what the slope blocked.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
