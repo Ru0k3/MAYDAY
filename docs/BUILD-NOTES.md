@@ -405,6 +405,75 @@ the true 1 MiB/s ramp rate instead of the diluted 0.5 MiB/s regression
 emptying. Live check still to do on the laptop: a sustained fill, not
 a single step.
 
+### Dead reckoning v4 (fix/dead-reckoning, on top of v3)
+
+The v3 live run on InstaBox (9 Dec 2026, manager v17, sustained fill
+2 MiB/s, 1 GiB limit, 5s poll) showed the projection works — in the
+quiet phase the status TTE ticked down about 5s per poll as the value
+age grew — but Warning was skipped: the sensor value held 25 MiB for
+~74s, then jumped 155 MiB in one poll, and the phase went Normal ->
+Critical. The v2 loop fix is confirmed again (exactly 1 status write
+per poll). Run 1 (a prefill burst) was invalid as a fill, but it
+validated the full pipeline end to end: pause, checkpoint verified at
+restore, cleanup reclaimed, Recovery -> Normal.
+
+Root cause: the velocity is max(window + burst, step), and the burst
+path reads a sensor step as a burst. A step is a whole refresh of
+growth arriving in one poll, so dividing the jump by one poll interval
+reads a steady fill as a burst tens of times faster than it is — the
+live run read 27.3 MB/s for a 2 MB/s fill, reading TTE collapsed to
+32.5s against the 47.11s warning line, and the true step rate (2 MB/s)
+lost to the max. A sensor step and a real burst look identical in one
+sample; they differ only against history.
+
+Fix: in the shipped `Estimate` path only, the burst check is skipped
+when the newest jump is a sensor step. A jump is a sensor step when
+all hold: the newest sample is a jump; at least three value changes
+exist in retained history; the prior step rate — the rate between the
+two changes before the newest one — is above zero; and the actual jump
+is at most 2.0x the size that rate predicts over the time since the
+previous change. Otherwise the burst stands: no history, a falling or
+flat prior rate, or a jump far above the prediction all keep the burst
+rate (safe default). The 2.0 tolerance matches the observed ~2x
+variation in the sensor refresh itself (80-160s on k3d). The cost of
+a jump wrongly treated as a step is bounded: the reading itself stays
+truthful, only the look-ahead is dulled for one refresh, and the step
+rate absorbs the jump at the next change. The trace harness is
+unchanged — `EstimateWithBurst` keeps the unmodified burst check, so
+the Section 6.2 comparison is still not re-baselined. The comparison
+must use the prior rate, not the step rate including the latest jump:
+that rate is defined as jump over time-since-last-change, so comparing
+the jump against it would be vacuous.
+
+Replay numbers (unit tests, not a live run): (a) a sustained fill at
+1 MiB/s, stepping 90 MiB every 90s, 620 MiB prefill — at the t=270s
+step poll the velocity is the regression slope 27/14 MiB/s (~1.93
+MiB/s), TTE ~69.48s, Notice; the unmodified burst check on the same
+samples reads 18 MiB/s, TTE ~7s, Critical. At t=360s, 90s after the
+last change, the held step rate (1 MiB/s) projects 890 MiB to 980
+MiB, TTE 44s, Warning on projection while the reading TTE (134s) is
+still Normal. (b) A genuine burst on a 0.5 MiB/s fill, stepping 45
+MiB every 90s, 100 MiB prefill, then a +295 MiB jump at t=360s (45
+MiB steady plus a 250 MiB burst): the history predicts 45 MiB, so the
+burst rate stands — velocity 59 MiB/s, TTE ~8.37s, Critical promptly.
+The step rate alone would give TTE ~151s (Normal), so the Critical
+comes from the burst check. A table test pins the rule itself: a jump
+at the predicted size is a step, exactly 2x is still a step, just
+above 2x is a burst; fewer than three changes, a falling prior rate,
+or a flat latest sample all leave the burst standing. The sensor-step
+replay fails on v3 code (gate reverted) and passes on v4; the burst
+replay passes on both.
+
+Live check (InstaBox, sustained fill): the first two jumps after fill
+start have fewer than three changes, so the burst stands there — a
+fast fill still goes Critical at jump 1 or 2, and the v3 rate (2
+MiB/s) cannot be reused. The fill must be slow enough that the burst
+TTE at jumps 1-2 stays above the 47.11s warning line: prefill 100
+MiB at 0.85 MiB/s gives jump 1 TTE ~55.4s (Notice), jump 2 ~50.4s
+(Notice), jump 3 onward suppressed by v4 (TTE ~424s, back to Normal),
+and Warning on projection at used ~907.5 MiB, about 15.8 minutes in,
+while the reading TTE is ~137s (Normal).
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default

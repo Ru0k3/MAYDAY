@@ -524,6 +524,196 @@ func TestSustainedFillProjectionBridgesWarning(t *testing.T) {
 	}
 }
 
+// TestBurstIsSensorStep pins the v4 rule directly: the newest jump is a
+// sensor step when it is near the size the established step rate predicts
+// over the time since the previous change. Three changes at 1 MiB/s, 90s
+// apart, predict a 90 MiB jump; 90 MiB is a step, exactly 2x (180 MiB)
+// is still a step, just above 2x is a burst. With fewer than three
+// changes there is no established rate, so the burst stands; a falling
+// prior rate is no established fill rate either.
+func TestBurstIsSensorStep(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
+
+	tests := []struct {
+		name    string
+		samples []Sample
+		want    bool
+	}{
+		{
+			name:    "jump at the predicted size is a sensor step",
+			samples: []Sample{{at(0), 100 * mib}, {at(90), 190 * mib}, {at(180), 280 * mib}, {at(270), 370 * mib}},
+			want:    true,
+		},
+		{
+			name:    "jump at exactly twice the predicted size is still a step",
+			samples: []Sample{{at(0), 100 * mib}, {at(90), 190 * mib}, {at(180), 280 * mib}, {at(270), 460 * mib}},
+			want:    true,
+		},
+		{
+			name:    "jump just above twice the predicted size is a burst",
+			samples: []Sample{{at(0), 100 * mib}, {at(90), 190 * mib}, {at(180), 280 * mib}, {at(270), 461 * mib}},
+			want:    false,
+		},
+		{
+			name:    "fewer than three changes leaves the burst standing",
+			samples: []Sample{{at(0), 100 * mib}, {at(90), 190 * mib}, {at(180), 280 * mib}},
+			want:    false,
+		},
+		{
+			name:    "falling prior rate is no established fill rate",
+			samples: []Sample{{at(0), 300 * mib}, {at(90), 200 * mib}, {at(180), 100 * mib}, {at(270), 500 * mib}},
+			want:    false,
+		},
+		{
+			name:    "no jump on the latest sample is not a sensor step",
+			samples: []Sample{{at(0), 100 * mib}, {at(90), 190 * mib}, {at(180), 280 * mib}, {at(185), 280 * mib}},
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := burstIsSensorStep(tt.samples); got != tt.want {
+				t.Errorf("burstIsSensorStep = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSustainedFillSensorStepDoesNotBurst replays the v3 live-run failure
+// shape with history: a sustained fill at 1 MiB/s, the value stepping
+// 90 MiB every 90s (5s polls), 620 MiB prefill. At the t=270s step poll
+// the jump is the third change, so the jump history exists: the prior
+// step rate is 1 MiB/s, the predicted jump is 90 MiB, the actual jump
+// is 90 MiB, so it is a sensor step and the burst check must not fire.
+// Without v4 the burst rate (90 MiB / 5s = 18 MiB/s) collapses the TTE
+// to ~7s and the level skips straight to Critical; with v4 the velocity
+// is the regression slope (~1.93 MiB/s), TTE ~69s, Notice. At t=360s,
+// 90s after the last change, the held step rate projects 890 MiB to 980
+// MiB, TTE 44s — Warning on projection while the reading TTE (134s) is
+// still Normal. The v3 test already covers the quiet-poll crossing;
+// this test pins the jump poll, where v4 changes the answer.
+func TestSustainedFillSensorStepDoesNotBurst(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	threshold := int64(1 << 30)
+	cfg := dca1620Budget(threshold)
+
+	series := func(end int) []Sample {
+		var samples []Sample
+		for s := 0; s <= end; s += 5 {
+			used := 620 * mib
+			if s >= 90 {
+				used = 710 * mib
+			}
+			if s >= 180 {
+				used = 800 * mib
+			}
+			if s >= 270 {
+				used = 890 * mib
+			}
+			samples = append(samples, Sample{Time: base.Add(time.Duration(s) * time.Second), UsedBytes: used})
+		}
+		return samples
+	}
+
+	// At the step poll the velocity must be the regression slope, not the
+	// burst rate: the jump is a sensor step, so the burst check is
+	// suppressed and the step rate (1 MiB/s) is below the regression.
+	jump := series(270)
+	now := base.Add(270 * time.Second)
+	est := Estimate(jump, threshold, now, 2*time.Minute, 90*time.Second)
+	regression := EstimateWith(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
+	if est.VelocityBytesPerSec != regression.VelocityBytesPerSec {
+		t.Errorf("velocity = %v, want the regression-only velocity %v (burst suppressed)", est.VelocityBytesPerSec, regression.VelocityBytesPerSec)
+	}
+	if est.VelocityBytesPerSec >= 18*float64(mib) {
+		t.Errorf("velocity = %v, must stay below the 18 MiB/s burst rate", est.VelocityBytesPerSec)
+	}
+	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-1876.0/27.0) > 0.01 {
+		t.Errorf("TTE = %v, want ~69.48s", est.TimeToThresholdSeconds)
+	}
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelNotice {
+		t.Errorf("level at the step poll = %s, want %s", got, LevelNotice)
+	}
+	// Contrast: the unmodified burst check (harness) reads the same jump
+	// as 18 MiB/s — that is what v4 suppresses.
+	burstOnly := EstimateWithBurst(AlgorithmRegression, jump, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(burstOnly.VelocityBytesPerSec-18*float64(mib)) > 1e-6 {
+		t.Errorf("harness burst velocity = %v, want 18 MiB/s", burstOnly.VelocityBytesPerSec)
+	}
+
+	// 90s after the last change the held step rate projects the reading
+	// to Warning while the reading alone is still Normal.
+	quiet := series(360)
+	now = base.Add(360 * time.Second)
+	est = Estimate(quiet, threshold, now, 2*time.Minute, 90*time.Second)
+	if math.Abs(est.VelocityBytesPerSec-1.0*float64(mib)) > 1e-6 {
+		t.Errorf("velocity = %v, want the held 1 MiB/s step rate", est.VelocityBytesPerSec)
+	}
+	if est.ProjectedUsageBytes != 980*mib {
+		t.Errorf("projected = %d, want %d", est.ProjectedUsageBytes, 980*mib)
+	}
+	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-44) > 1e-6 {
+		t.Errorf("projected TTE = %v, want 44", est.TimeToThresholdSeconds)
+	}
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelWarning {
+		t.Errorf("level on projected usage = %s, want %s", got, LevelWarning)
+	}
+	readingTTE := 134.0
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: 890 * mib, ThresholdBytes: threshold, TimeToThresholdSeconds: &readingTTE, Quality: QualityOK}, cfg); got != LevelNormal {
+		t.Errorf("level on reading alone = %s, want %s", got, LevelNormal)
+	}
+}
+
+// TestGenuineBurstStillCritical replays a real burst on top of a steady
+// fill: 0.5 MiB/s, the value stepping 45 MiB every 90s, then a jump of
+// 295 MiB at t=360s (45 MiB of steady growth plus a 250 MiB burst). The
+// jump history predicts 45 MiB, so 295 MiB is far above it and the burst
+// rate stands: velocity 59 MiB/s, TTE ~8.4s, Critical promptly. The step
+// rate alone would give TTE ~151s (Normal), so the Critical comes from
+// the burst check, not the step rate. The early jumps stay below Warning
+// (burst TTE ~98s, ~93s, then a suppressed sensor step), so the series
+// reaches the burst poll without pausing.
+func TestGenuineBurstStillCritical(t *testing.T) {
+	const mib = int64(1 << 20)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	threshold := int64(1 << 30)
+	cfg := dca1620Budget(threshold)
+
+	var samples []Sample
+	for s := 0; s <= 360; s += 5 {
+		used := 100 * mib
+		if s >= 90 {
+			used = 145 * mib
+		}
+		if s >= 180 {
+			used = 190 * mib
+		}
+		if s >= 270 {
+			used = 235 * mib
+		}
+		if s >= 360 {
+			used = 530 * mib
+		}
+		samples = append(samples, Sample{Time: base.Add(time.Duration(s) * time.Second), UsedBytes: used})
+	}
+	now := base.Add(360 * time.Second)
+	est := Estimate(samples, threshold, now, 2*time.Minute, 90*time.Second)
+
+	if math.Abs(est.VelocityBytesPerSec-59*float64(mib)) > 1e-6 {
+		t.Errorf("velocity = %v, want the 59 MiB/s burst rate", est.VelocityBytesPerSec)
+	}
+	if est.TimeToThresholdSeconds == nil || math.Abs(*est.TimeToThresholdSeconds-494.0/59.0) > 0.01 {
+		t.Errorf("TTE = %v, want ~8.37s", est.TimeToThresholdSeconds)
+	}
+	if got := NextLevel(LevelNormal, Risk{UsageBytes: est.ProjectedUsageBytes, ThresholdBytes: threshold, TimeToThresholdSeconds: est.TimeToThresholdSeconds, Quality: est.Quality}, cfg); got != LevelCritical {
+		t.Errorf("level on the burst = %s, want %s", got, LevelCritical)
+	}
+}
+
 // TestReplaySyntheticFill replays a synthetic fill sample by sample. The
 // ramp runs at 10 MiB/s (100 MiB per 10s step) and then the value freezes
 // at 300 MiB. While the value is fresh, the v3 step rate holds the ramp

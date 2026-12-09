@@ -46,20 +46,25 @@ const (
 
 // Estimate computes the shipped estimator: algorithm C (least-squares slope
 // over the six-interval window) plus the burst check, plus the step rate
-// (v3). C won the Section 6.2 trace comparison; see docs/BUILD-NOTES.md,
-// step 10. The window alone cannot carry a fill across the sensor step:
-// usedBytes moves in jumps about a refresh apart, so between jumps the
-// six-interval slope dilutes toward zero and the projection dies (v2 live
-// run: 9.2 MB/s at the step poll, 1.65 MB/s one poll later, Warning never
-// reached). The step rate is the rate between the last two value changes,
-// held until the next change arrives, so the fill rate survives the ~90s
-// value lag. It is the max of the two velocities, never below the window
-// slope, so the burst response and the smoothing are kept. thresholdBytes
-// <= 0 leaves the TTE unknown. maxAge <= 0 disables the stale check.
-// projectionCap <= 0 means no cap: the projection uses the full value age.
-// The controller passes the sensor refresh (90s) as the cap, so a value
-// that has sat unchanged for longer than one refresh is carried forward
-// at most one refresh, not indefinitely.
+// (v3), with the burst check disambiguated by jump history (v4). C won the
+// Section 6.2 trace comparison; see docs/BUILD-NOTES.md, step 10. The window
+// alone cannot carry a fill across the sensor step: usedBytes moves in jumps
+// about a refresh apart, so between jumps the six-interval slope dilutes
+// toward zero and the projection dies (v2 live run: 9.2 MB/s at the step
+// poll, 1.65 MB/s one poll later, Warning never reached). The step rate is
+// the rate between the last two value changes, held until the next change
+// arrives, so the fill rate survives the ~90s value lag. It is the max of
+// the two velocities, never below the window slope, so the burst response
+// and the smoothing are kept. The burst check itself is gated by the jump
+// history (v4): a jump the size the established step rate predicts is a
+// sensor step, not a burst, so the step rate governs; a jump far above it
+// is a real burst and the burst rate stands. With no history the burst
+// stands (safe default). thresholdBytes <= 0 leaves the TTE unknown.
+// maxAge <= 0 disables the stale check. projectionCap <= 0 means no cap:
+// the projection uses the full value age. The controller passes the sensor
+// refresh (90s) as the cap, so a value that has sat unchanged for longer
+// than one refresh is carried forward at most one refresh, not
+// indefinitely.
 func Estimate(samples []Sample, thresholdBytes int64, now time.Time, maxAge, projectionCap time.Duration) Result {
 	return estimate(AlgorithmRegression, samples, thresholdBytes, now, maxAge, projectionCap, true, true)
 }
@@ -96,7 +101,18 @@ func estimate(alg Algorithm, samples []Sample, thresholdBytes int64, now time.Ti
 		est.ProjectedUsageBytes = samples[len(samples)-1].UsedBytes
 		return est
 	}
-	if burst {
+	// The burst check keeps the last interval when it rises faster than the
+	// smoothed slope — but only when the jump is a real burst. A sensor step
+	// also rises in one interval: the value sat flat for ~90s and then
+	// jumped by a whole refresh of growth, so dividing the jump by one poll
+	// reads a steady fill as a burst tens of times faster than it is (v3
+	// live run: 27.3 MB/s for a 2 MB/s fill, TTE 32.5s, straight to
+	// Critical, Warning skipped). The jump history disambiguates: a jump
+	// near the size the established step rate predicts is a sensor step,
+	// so the step rate governs; a jump far above it is a real burst. With
+	// no history the burst stands (safe default). Shipped path only; the
+	// trace harness keeps the unmodified burst check.
+	if burst && !(step && burstIsSensorStep(window)) {
 		velocity = burstSlope(velocity, samples)
 	}
 	// The step rate is the fill rate the sensor value has actually been
@@ -164,6 +180,65 @@ func stepVelocity(samples []Sample) (float64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// sensorStepTolerance is how much larger a jump may be than the size the
+// established step rate predicts and still count as a sensor step. The
+// sensor refresh itself varies about 2x (80-160s observed on k3d), so a
+// jump within 2x of the predicted size is ordinary sensor variation;
+// beyond that the growth was concentrated recently, which is a real
+// burst. A jump treated as a step is bounded: the reading itself is
+// truthful, only the look-ahead is dulled for one refresh, and the step
+// rate absorbs the jump at the next change.
+const sensorStepTolerance = 2.0
+
+// burstIsSensorStep reports whether the newest jump is the sensor catching
+// up after a refresh rather than a real burst. It compares the jump
+// against the size the established step rate predicts: the rate between
+// the two value changes before the newest one, times the time from the
+// previous change to this one. A jump near the predicted size is a sensor
+// step; a jump far above it is a real burst. With fewer than three
+// changes there is no established rate, so it reports false and the burst
+// stands (safe default). Samples must be in time order with strictly
+// advancing timestamps; the scan is by slice position.
+func burstIsSensorStep(samples []Sample) bool {
+	// Change points, newest first. A change is a sample whose value
+	// differs from its predecessor.
+	var changes []int
+	for i := len(samples) - 1; i > 0; i-- {
+		if samples[i].UsedBytes != samples[i-1].UsedBytes {
+			changes = append(changes, i)
+			if len(changes) == 3 {
+				break
+			}
+		}
+	}
+	if len(changes) < 3 {
+		return false
+	}
+	latest, previous, before := changes[0], changes[1], changes[2]
+	// The newest jump must be on the latest sample: an older jump is not
+	// what the burst check is reading.
+	if latest != len(samples)-1 {
+		return false
+	}
+	priorDelta := samples[previous].Time.Sub(samples[before].Time).Seconds()
+	if priorDelta <= 0 {
+		return false
+	}
+	priorRate := float64(samples[previous].UsedBytes-samples[before].UsedBytes) / priorDelta
+	if priorRate <= 0 {
+		return false
+	}
+	elapsed := samples[latest].Time.Sub(samples[previous].Time).Seconds()
+	if elapsed <= 0 {
+		return false
+	}
+	actual := float64(samples[latest].UsedBytes - samples[previous].UsedBytes)
+	if actual <= 0 {
+		return false
+	}
+	return actual <= sensorStepTolerance*priorRate*elapsed
 }
 
 // lastValueChange returns the time of the newest sample whose value differs
