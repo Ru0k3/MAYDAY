@@ -242,6 +242,54 @@ leader election and exited, and the restarted manager's duplicate cleanup call r
 the app's replay cache (0.66ms). That run is excluded; it is why the benchmark
 manager ran with leader election off.
 
+### Cleanup safety floor (decision, 10 Dec 2026)
+
+The open question was whether to raise the Cleanup budget in
+`warningConfig` from the measured 3s to an 8s "safety floor" for the
+node-wide API stall. The answer is no — Cleanup stays 3s.
+
+- **The 8s figure has no provenance.** No 8s duration exists anywhere in
+  the repo, the docs, or the git history. The stall event is real
+  (above): the manager lost leader election and exited. What was
+  measured in that run is the restarted manager's duplicate cleanup
+  call reading the app's replay cache in 0.66ms — and the stall's own
+  duration was never recorded. The "8s cleanup outlier" was an earlier
+  assistant's claim, not a measurement.
+- **The stall was not a cleanup duration.** It was a node-wide API
+  event: the manager could not reach the API server at all, lost
+  leader election, and exited. It could equally have hit pause,
+  checkpoint, verify, or the Summary fetch. Attributing it to Cleanup
+  would imply cleanup itself takes 8s, which nothing measured.
+- **Cleanup is a planning number only.** `warningConfig` is used in
+  exactly one place (controller line 357, via `ForSize`) for the level
+  math: it sizes the bands through `Required.Total()`. It is not a
+  timeout anywhere. The cleanup call itself is bounded by the 90s
+  `cleanupTimeout` in `internal/appclient` (tombstone grace plus the
+  delete pass, with the 2-minute lease and replay on timeout), so a
+  slow cleanup is already handled operationally.
+- **Stall risk lives in Buffer.** `Buffer` (10s) is the `Required`
+  split for unmodeled delays in the intervention window — API latency,
+  poll gaps, scheduling — plus the 10s decision margin, so the Warning
+  band already carries 20s of slack above the measured phases. A
+  manager exit on leader-election loss is a liveness issue, not a
+  budget issue: no budget value keeps a dead manager working.
+- **What raising it would cost.** Cleanup 3s → 8s shifts every band
+  +5s: required 37.1146s → 42.1146s, Warning 47.1146s → 52.1146s,
+  Critical 37.1146s → 42.1146s, Notice 94.2292s → 104.2292s. Two
+  dead-reckoning replay tests pin the current lines (reading TTE 100s
+  and 102s asserted Normal) and would fail, and the live-check recipe
+  (prefill 70 MiB, tuned to the 907.5–943.9 MiB window the 47.11s /
+  94.23s lines produce) would need re-tuning and a live re-validation
+  — all to budget for a number that was never measured.
+- **Revisit rule.** If a future stall is measured with a duration,
+  record the duration and which phase it hit. If it hit cleanup work
+  (not the API layer), resize Cleanup from that measurement; if it hit
+  the API layer, it belongs in Buffer.
+
+`TestShippedCleanupBudget` pins Cleanup at 3s and the 37.1146s /
+47.1146s / 94.2292s bands for a 1 GiB threshold, so a future change
+cannot move them silently.
+
 ### Dead reckoning on the 90s sensor (fix/dead-reckoning)
 
 The stale limit was three missed polls (`3 * interval`, 33s at an 11s poll),

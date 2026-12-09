@@ -35,6 +35,39 @@ func TestRequiredTotal(t *testing.T) {
 	}
 }
 
+// TestShippedCleanupBudget pins the controller's warningConfig Cleanup value
+// and the bands it produces for a 1 GiB threshold (decision, 10 Dec 2026;
+// see docs/BUILD-NOTES.md). Cleanup stays 3s: the slowest measured cleanup
+// is 2.057s (step 7 timing runs) and the 8s figure from the node-wide API
+// stall was never a measured cleanup duration — the stall run's cleanup
+// took 0.66ms from the replay cache. Raising Cleanup moves every band by
+// the same amount, so a change here must also re-tune the live-check recipe
+// and the dead-reckoning replay tests that pin these lines.
+func TestShippedCleanupBudget(t *testing.T) {
+	cfg := dca1620Budget(1 << 30)
+	if got := cfg.Required.Cleanup; got != 3*time.Second {
+		t.Errorf("Cleanup = %s, want 3s", got)
+	}
+	if got, want := cfg.Required.Total(), 37*time.Second+114*time.Millisecond+600*time.Microsecond; got != want {
+		t.Errorf("Total = %s, want %s", got, want)
+	}
+
+	required := cfg.Required.Total().Seconds()
+	warning := required + cfg.DecisionMargin.Seconds()
+	risk := func(tte float64) Risk {
+		return Risk{UsageBytes: 100, ThresholdBytes: 1000, TimeToThresholdSeconds: &tte, Quality: QualityOK}
+	}
+	if got := NextLevel(LevelNormal, risk(required), cfg); got != LevelCritical {
+		t.Errorf("TTE at required (%vs) = %s, want Critical", required, got)
+	}
+	if got := NextLevel(LevelNormal, risk(warning), cfg); got != LevelWarning {
+		t.Errorf("TTE at warning (%vs) = %s, want Warning", warning, got)
+	}
+	if got := NextLevel(LevelNormal, risk(2*warning), cfg); got != LevelNotice {
+		t.Errorf("TTE at twice warning (%vs) = %s, want Notice", 2*warning, got)
+	}
+}
+
 // TestUploadDurationFromMeasuredThroughput pins the Benchmark 2 measurement
 // (docs/BUILD-NOTES.md): about 8.9 ms per MiB, so a 1 GiB checkpoint takes
 // about 9.1s, close to the measured 9.16s.

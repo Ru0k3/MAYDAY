@@ -80,6 +80,16 @@ const sensorRefreshSeconds = 90
 // Cleanup are measured too (step 7 timing runs): the slowest of three
 // Warning runs was 0.87ms pause and 2.06s cleanup, budgeted at 1ms and 3s.
 // Checkpoint, Verify, Buffer and the decision margin remain estimates.
+//
+// Cleanup stays 3s (decision, 10 Dec 2026; see docs/BUILD-NOTES.md). An
+// earlier proposal raised it to 8s for a node-wide API stall, but no 8s
+// cleanup was ever measured: the stall run's cleanup took 0.66ms (replay
+// cache) and the stall itself was the manager losing leader election and
+// exiting — an API-layer event that could have hit any phase, not a
+// cleanup duration. Stall risk lives in Buffer (10s) plus the decision
+// margin (10s), not in Cleanup. Cleanup is a planning number only: it
+// sizes the bands through Required.Total; the cleanup call itself is
+// bounded by the 90s cleanupTimeout in internal/appclient with replay.
 var warningConfig = predict.WarningConfig{
 	Required: predict.Required{
 		Pause:      time.Millisecond,
