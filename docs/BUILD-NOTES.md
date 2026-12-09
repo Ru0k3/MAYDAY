@@ -676,6 +676,39 @@ run 3 1,032,427,822 B. Pause is Paused minus PhaseChanged (both in the
 same second in all three runs); cleanup is CleanupCompleted minus
 CheckpointVerified (2s in all three, second precision).
 
+### Laptop live check (k3d, 9 Dec 2026, manager v17)
+
+Three sustained-fill runs on the laptop k3d cluster, recipe unchanged
+from the InstaBox v6 check: 1 GiB limit, 5s poll, prefill 70 MiB, fill
+0.85 MiB/s, policy applied only after the Summary value already showed
+the prefill so the first sample contained it. Warning fired on the
+projection in all three runs, and the status write gate held at exactly
+one write per 5s poll (212, 208 and 205 writes over 1060.8s, 1040.6s
+and 1025.4s; no second-scale bursts). The velocity at every Warning
+poll was the step rate (0.81-0.84 MiB/s), and the projected TTE ticked
+down ~5s per poll as the age grew.
+
+The reading level at the cross is the sensitivity the InstaBox recipe
+note above records: this cluster's sensor period was ~64-98s, not the
+90-100s the 70 MiB prefill was tuned for, so the triggering step landed
+at 938.8-952.4 MiB instead of 907.5-943.9 MiB. Runs 1 and 3 crossed
+with the reading TTE above the 94.23s Notice line (Normal); run 2's
+step landed at 952.4 MiB and crossed with the reading TTE 85.67s
+(Notice), so the strict "reading alone Normal" criterion held in 2 of 3
+runs. The projection still raised Warning before the reading did in
+every run.
+
+| Run | Warning poll (eventTime) | Reading | Reading TTE | Projected TTE | Velocity | Age |
+|---|---|---|---|---|---|---|
+| 1 | 2026-12-09T17:56:41.828951Z | 984,399,872 B (938.80 MiB) | 101.12 s (Normal) | 45.29 s | 883,529 B/s | 55.83 s |
+| 2 | 2026-12-09T18:15:19.381638Z | 998,686,720 B (952.42 MiB) | 85.67 s (Notice) | 45.29 s | 876,080 B/s | 40.38 s |
+| 3 | 2026-12-09T18:35:07.183832Z | 993,329,152 B (947.31 MiB) | 94.41 s (Normal) | 43.23 s | 851,716 B/s | 51.18 s |
+
+Phase path in all three: jump 1 Normal -> Notice -> Normal (the
+coin-flip burst), then Normal -> Notice -> Warning on the projection.
+The runs were stopped at Warning to capture the crossing, so no
+checkpoint/pause/cleanup times are recorded here.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
