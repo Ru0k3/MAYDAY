@@ -642,6 +642,40 @@ history, so the burst stands; Notice vs Warning depends on the
 sensor period) — not a defect; the criterion is about the
 projection, which is what the slope blocked.
 
+### Live check results (InstaBox, 9 Dec 2026, manager v20)
+
+Three sustained-fill runs, 1 GiB limit, 5s poll, prefill 70 MiB, fill
+0.85 MiB/s, policy applied after the app was Ready with the prefill
+already in the first sample. All three met the criterion: Warning fired
+on a poll where the reading alone was Normal (reading TTE above the
+94.23s Notice line) but the projection crossed the 47.11s Warning line.
+The velocity at every Warning poll is the step rate (0.84-0.89 MB/s),
+not the burst and not the inflated slope. Jump 1 in each run went
+Notice on the burst, by design (no history, so the burst stands); the
+suppression engaged from jump 2 onward, and the projected TTE ticked
+down ~5s per poll as the age grew. The status write rate stayed at
+about one per 5s poll in all three runs (run 1: 179 writes in 15 min;
+run 2: 235 in 20 min; run 3: 227 in 20 min) — the v2 loop fix holds on
+v20. After each Warning the pipeline ran end to end: pause confirmed,
+checkpoint verified at level restore, cleanup reclaimed, Recovery ->
+Normal.
+
+| Run | Warning poll (eventTime) | Reading | Reading TTE | Projected TTE | Velocity | Checkpoint | Pause | Cleanup |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2026-12-09T05:09:04Z | 964,747,264 B | 123.72 s | 43.10 s | 881,022 B/s | 1,038,194,688 B | <1 s | 2 s |
+| 2 | 2026-12-09T05:30:39Z | 973,676,544 B | 106.74 s | 45.80 s | 937,574 B/s | 1,025,711,616 B | <1 s | 2 s |
+| 3 | 2026-12-09T05:49:56Z | 970,108,928 B | 113.78 s | 42.90 s | 910,787 B/s | 1,032,844,800 B | <1 s | 2 s |
+
+Phase path in all three runs: Normal -> Notice -> Warning -> Critical
+-> Recovery -> Normal. First samples (prefill in the first sample):
+run 1 123,592,704 B, run 2 78,946,304 B, run 3 125,378,560 B. Jump 1
+Notice polls: run 1 TTE 51.50s (burst 16,787,046 B/s), run 2 TTE
+56.55s (burst 16,072,704 B/s), run 3 TTE 68.33s (burst 12,858,163
+B/s). Cleanup reclaimed: run 1 1,037,775,559 B, run 2 1,025,297,506 B,
+run 3 1,032,427,822 B. Pause is Paused minus PhaseChanged (both in the
+same second in all three runs); cleanup is CleanupCompleted minus
+CheckpointVerified (2s in all three, second precision).
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
