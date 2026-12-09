@@ -474,6 +474,101 @@ MiB at 0.85 MiB/s gives jump 1 TTE ~55.4s (Notice), jump 2 ~50.4s
 and Warning on projection at used ~907.5 MiB, about 15.8 minutes in,
 while the reading TTE is ~137s (Normal).
 
+### Dead reckoning v5 (fix/dead-reckoning, on top of v4)
+
+The v4 live run on InstaBox (9 Dec 2026, manager v18, sustained fill
+0.85 MiB/s, 1 GiB limit, 5s poll, prefill 100 MiB) showed Warning
+does fire — but on the burst, not the projection, so the criterion was
+not met. First sample 130,105,344 B at 03:39:08Z (the policy was
+applied after the app was Ready, so ~35s of fill was already in it).
+Jump 1 at 03:40:34Z: 130 MiB -> 216 MiB (+85,721,088 B), burst
+velocity 17.1 MB/s, TTE 49.77s, Notice, then Normal. Jump 2 at
+03:42:15Z: 216 MiB -> 302 MiB (+85,721,088 B), burst velocity 17.1
+MB/s, TTE 44.38s, Warning — 2.7s below the 47.11s line. With the step
+rate (0.82 MiB/s) the reading TTE was ~900s and the projected TTE
+~867s, both Normal. The v2 loop fix holds on v18 (~1 status write per
+poll), and the pipeline ran end to end on the Warning: pause,
+checkpoint, cleanup, Recovery -> Normal. The recipe also drifted from
+its prediction: the first sample was 130 MiB not 100 MiB, and the
+sensor interval was ~100s not 90s, so the jumps were 85.7 MiB not
+76.5 MiB.
+
+Root cause: only two value changes existed at jump 2, and v4 needs
+three (the prior rate comes from the two changes before the newest
+one), so the suppression never engaged.
+
+Fix: engage the suppression one change earlier. With three or more
+changes the v4 rule is unchanged. With exactly two changes the prior
+rate comes from the first observed value to the previous change — the
+first jump — over one sensor refresh (the projection cap the
+controller passes, 90s), not over the time from the first sample to
+the change. The value only moves at refreshes, so the first jump is
+one refresh of growth whatever phase the first sample fell in; the
+time from the first sample to the change can be a few seconds while
+the growth is a whole refresh, and dividing by it would read a steady
+fill as tens of MB/s and let a real burst through. A table test pins
+exactly that: first sample 5s before a refresh, a 90 MiB jump, then
+a 340 MiB jump — over the refresh the prior rate is 1 MiB/s and the
+340 MiB jump is a burst; over the raw 5s it would be 18 MiB/s and the
+burst would pass as a step. With fewer than two changes, no refresh
+given, or a falling prior rate, the burst stands (safe default). The
+trace harness is unchanged. A bulk write landing inside the initial
+interval (for example the prefill, if the policy starts before the
+app) inflates the prior rate the same way a bulk write inside v4's
+prior interval would — the same class of risk v4 already accepts,
+bounded the same way — which is why the live-check recipe keeps the
+prefill out of the initial interval (policy after the app is Ready,
+prefill already in the first sample).
+
+Replay numbers (unit tests, not a live run): (a) a sustained fill at
+1 MiB/s, stepping 90 MiB every 90s, 620 MiB prefill — at the t=180s
+step poll, with only two changes, the velocity is the regression
+slope 27/14 MiB/s (~1.93 MiB/s), TTE ~116.15s, Normal; on v4 code
+the burst rate (18 MiB/s) gives TTE ~12s, Critical. At t=360s, 90s
+after the last change, the held step rate (1 MiB/s) projects 890 MiB
+to 980 MiB, TTE 44s, Warning on projection while the reading TTE
+(134s) is still Normal. (b) The v4 live run replayed with its exact
+numbers (first sample 130,105,344 B, jumps of 85,721,088 B at t=86s
+and t=187s): at the second step poll the velocity is the regression
+slope, below the 17.1 MB/s burst rate, level Normal; 90s later the
+held step rate (85,721,088 B over 100s on the poll grid) projects to
+376,124,866 B, TTE ~813.82s, Normal. (c) An early genuine burst at
+the second jump (0.5 MiB/s, stepping 45 MiB every 90s, 100 MiB
+prefill, then a +295 MiB jump at t=180s): the history predicts 90
+MiB, so the burst rate stands — velocity 59 MiB/s, TTE ~9.90s,
+Critical promptly; the step rate alone would give TTE ~199s
+(Normal). The v4 burst replay still passes (59 MiB/s, TTE ~8.37s,
+Critical at t=360s). The sensor-step replays fail on v4 code (gate
+reverted to three changes) and pass on v5; the burst replays pass on
+both. No existing test was changed; three new replay tests and seven
+new table cases were added.
+
+Live check (InstaBox, sustained fill) — recipe corrected in two
+places from the v4 recipe, both with numbers. First, the policy goes
+on AFTER the app is Ready, with the prefill already in the first
+sample — not before the app starts. The sensor only updates at
+refreshes, so a prefill written after the policy starts appears at
+the first refresh (jump 1), not the first sample: with the policy
+before the app, jump 1 is prefill plus one period of fill (~126.5
+MiB at a 50 MiB prefill), burst velocity ~25.3 MB/s, TTE ~35.5s,
+Critical at jump 1. Second, the prefill is 70 MiB, not 50 or 100.
+Warning on projection with the reading still Normal needs a step
+value in 907.5-943.9 MiB (reading TTE above the 94.23s Notice line,
+projection at age 90s below the 47.11s Warning line); with 90s steps
+of 76.5 MiB, prefill 70 puts a step at about 911 MiB, prefill 50 puts
+steps at about 891 and 968 MiB (both outside), and prefill 100 puts
+about 941 MiB (inside for 90s steps, outside at 950 MiB for 100s steps).
+Prefill 70 works for the 90-100s periods actually observed. Expected:
+jump 1 Notice (burst TTE ~52s), jump 2 suppressed by v5 to Normal,
+Warning on projection at reading ~911-920 MiB, about 16 minutes in,
+reading TTE ~122-132s (Normal). Sensitivity: the crossing depends on
+a step landing in that window, which depends on the first sample and
+the actual sensor period — at 80s or 160s periods no fixed prefill
+lands a step in it, so the projection may cross with the reading in
+Notice instead. The projection still warns first; report the actual
+step values and the reading level at the crossing rather than forcing
+the recipe.
+
 ## Slow resume ramp + retry budget (step 8)
 
 - The example app reopens intake at 10% -> 50% -> 100% of `-max-inflight` (default
