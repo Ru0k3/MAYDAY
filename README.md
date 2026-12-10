@@ -558,13 +558,34 @@ The project aims to improve application resilience and reduce avoidable work los
 
 ## 16. Current Project Status
 
-**Current stage: Learning and initial design.**
+**Current stage: algorithm selection (build step 10).**
 
-The project architecture and major technology choices have been identified, but implementation and experimental validation are still pending.
+The repository now contains a Kubebuilder scaffold and the `StorageCheckpointPolicy` CRD. The controller selects the Pods a Policy names, polls the kubelet Summary API through the node proxy, keeps a bounded per-Pod history, and publishes the worst selected Pod's usage plus a least-squares estimate over a six-interval window, with a last-interval burst check, to the Policy status (growth velocity, time to threshold, quality, sample count, measurement time and window). The status also carries the workflow phase (`Normal`, `Notice`, `Warning`, `Critical`, `Recovery`), derived from the warning rule with hysteresis; events fire only on phase changes. On a transition to Warning or worse the controller calls the application's pause endpoint, and it resumes the app when the phase returns to Normal.
 
-The immediate next step is to learn Docker fundamentals and then progressively build the Kubernetes components.
+Checkpointing and cleanup are wired: the app uploads its checkpoint directly to the S3-compatible backend and the controller verifies it up to the `restore` level. For a verified generation the app offers a cleanup manifest, the controller sends only approved, unchanged, local candidates back under a stable lease, and the app tombstones, revalidates and deletes them. The Policy status carries the four-number reclamation report, with the Summary API drop as the measured headline. `examples/pillow-app` implements the contract, the readiness split and the safe executor.
 
-The project will be developed incrementally, with each component tested before integrating it into the complete system.
+Resume is a ramp, not a switch: after a measured cleanup the controller enters `Recovery`, calls resume, and returns to `Normal` after a 30s settle. The example app reopens intake at 10% -> 50% -> 100% of its in-flight cap, and `examples/pillow-app/flood` is the client that backs off with full jitter, honours `Retry-After`, spends a ~10% retry budget and sends idempotency keys. Two 30-job flood runs passed with no second Critical and no restarts.
+
+Packaging is now the primary install: `charts/mayday` ships the CRD, the Section 5.3 RBAC and a single-replica controller Deployment, and `docs/INSTALL.md` carries the full install contract. Benchmark 4 measured 1.6-1.7m CPU and an 18-19Mi working set with about 41 API requests/min whether one or three Pods were protected on a node, well inside the 50m/64Mi request budget.
+
+Algorithm selection is now evidence-based: five usage traces under `test/traces/` are replayed through all five Section 6.2 estimators at the controller's 10s poll, and the least-squares slope over a six-interval window plus a last-interval burst check ships as the estimator. Benchmarks 1 and 3 (warning lead, and false vs missed warnings) are reported in `docs/BUILD-NOTES.md`, along with the cluster's coarse kubelet refresh. The build order in the guide is complete through step 10; the design questions kept open on purpose are the ones the guide lists for later work.
+
+---
+
+## 16.1 Development Quickstart
+
+```sh
+helm install mayday charts/mayday -n mayday-system --create-namespace \
+  --set image.repository=<registry>/mayday --set image.tag=<tag>
+# or the kustomize path:
+make deploy IMG=<registry>/mayday:tag
+
+make install    # install the CRDs into the current cluster
+make run        # run the controller from your host against ~/.kube/config
+make test       # envtest unit + integration tests (no cluster needed)
+```
+
+See `docs/INSTALL.md` for the install contract, the Policy sample and the workload requirements. The development cluster is `k3d` (kind is unavailable on the current host — see `docs/BUILD-NOTES.md`). A Policy needs `selector`, `storage`, and `appEndpoint`; see `config/samples/`.
 
 ---
 

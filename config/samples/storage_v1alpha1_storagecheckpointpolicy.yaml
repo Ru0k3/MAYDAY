@@ -1,0 +1,22 @@
+apiVersion: storage.mayday.dev/v1alpha1
+kind: StorageCheckpointPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: mayday
+    app.kubernetes.io/managed-by: kustomize
+  name: image-service
+spec:
+  selector:
+    matchLabels:
+      app: image-service
+  pollInterval: "11s"
+  storage:
+    bucket: mayday-checkpoints
+    endpoint: https://rgw.ceph.internal
+    credentialsSecret: mayday-s3-credentials
+  appEndpoint:
+    port: 8080
+    basePath: /mayday
+  cleanupRoots:
+    - /tmp/processed
+    - /tmp/cache

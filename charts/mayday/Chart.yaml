@@ -1,0 +1,10 @@
+apiVersion: v2
+name: mayday
+description: Storage-pressure checkpoint coordinator for Kubernetes
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/Ru0k3/MAYDAY
+sources:
+  - https://github.com/Ru0k3/MAYDAY

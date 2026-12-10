@@ -1,0 +1,46 @@
+# One replica is the v0.1 design; leader election makes restarts safe.
+replicaCount: 1
+
+image:
+  # Override with the registry you pushed `make docker-build` to.
+  repository: ghcr.io/ru0k3/mayday
+  tag: "" # defaults to appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  # Defaults to <fullname>-controller-manager.
+  name: ""
+  annotations: {}
+
+# MAYDAY never needs cluster-admin. The rules are the Section 5.3 set.
+rbac:
+  create: true
+
+leaderElection: true
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: []
+
+# The steady-state measurement is well below the request. The CPU limit stays
+# above the Section 13 starting budget because a checkpoint burst can starve a
+# tighter limit (see docs/BUILD-NOTES.md, Benchmark 4).
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# Extra manager flags, for example:
+#   extraArgs:
+#     - --metrics-bind-address=:8080
+#     - --metrics-secure=false
+extraArgs: []

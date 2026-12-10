@@ -1,0 +1,11 @@
+MAYDAY is installed in namespace {{ .Release.Namespace }}.
+
+The controller does not protect anything until you create a
+StorageCheckpointPolicy. See docs/INSTALL.md for the sample and the
+workload requirements.
+
+Check the controller:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "mayday.fullname" . }}-controller-manager
+
+Uninstall (delete Policies first):
+  helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
