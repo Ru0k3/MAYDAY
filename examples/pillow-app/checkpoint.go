@@ -71,6 +71,12 @@ func (a *app) checkpoint(w http.ResponseWriter, r *http.Request) {
 
 	a.checkMu.Lock()
 	status, started := a.checkpoints[req.Generation]
+	if started && status.State == stateFailed {
+		// A failed generation re-runs on a repeat request, so a transient
+		// failure is not final. The controller's attempt cap bounds total
+		// tries, so this cannot loop forever.
+		started = false
+	}
 	if !started {
 		status = appclient.CheckpointStatus{
 			State:      "pending",
@@ -92,7 +98,7 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 	gen := req.Generation
 	fail := func(err error) {
 		a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) {
-			s.State = "failed"
+			s.State = stateFailed
 			s.Error = err.Error()
 		})
 		log.Printf("checkpoint %d failed: %v", gen, err)

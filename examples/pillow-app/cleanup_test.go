@@ -396,7 +396,7 @@ func TestDeleteOneRestoresSupersededGeneration(t *testing.T) {
 	}
 	// The generation is superseded after tombstoning: the checkpoint is no
 	// longer the verified one.
-	a.checkpoints[gen] = appclient.CheckpointStatus{State: "failed", WorkloadID: testPodUID}
+	a.checkpoints[gen] = appclient.CheckpointStatus{State: stateFailed, WorkloadID: testPodUID}
 	if a.deleteOne(root, pending[0], record) {
 		t.Fatal("a superseded generation must not delete")
 	}

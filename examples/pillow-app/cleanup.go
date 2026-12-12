@@ -34,11 +34,12 @@ import (
 
 const maydayDir = ".mayday"
 
-// JSON error key and the checkpoint stateDone state, shared so a typo cannot
-// invent a new key or state.
+// JSON error key and the checkpoint states, shared so a typo cannot invent a
+// new key or state.
 const (
-	errorKey  = "error"
-	stateDone = "done"
+	errorKey    = "error"
+	stateDone   = "done"
+	stateFailed = "failed"
 )
 
 // cleanupCandidates is GET /mayday/cleanupcandidates?generation=N: the
