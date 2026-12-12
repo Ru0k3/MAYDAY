@@ -84,6 +84,12 @@ type app struct {
 	// reporting zeros for files that are already gone.
 	cleanupResults map[string]appclient.CleanupResult
 
+	// holds records how long each file was held open (checkpoint reads and
+	// image writes), so the tombstone grace is derived from measured p99
+	// reader durations (Section 10.3) instead of a picked number.
+	holdMu      sync.Mutex
+	holdSamples []time.Duration
+
 	draining atomic.Bool
 }
 
@@ -101,13 +107,21 @@ func main() {
 	jobTime := flag.Duration("job-time", 0, "minimum duration of one upload job, simulating processing")
 	flag.Parse()
 
+	// The manifest reports this directory as the candidates' base, so it
+	// must be absolute: the controller can only check root membership
+	// against an absolute base.
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	podUID := os.Getenv("MAYDAY_POD_UID")
 	if podUID == "" {
 		podUID, _ = os.Hostname()
 	}
 	a := &app{
 		basePath:       *basePath,
-		dir:            *dir,
+		dir:            absDir,
 		every:          *every,
 		size:           *size,
 		grace:          *grace,
@@ -222,10 +236,12 @@ func (a *app) writeSized(path string, block []byte, size int64) (err error) {
 	if err != nil {
 		return err
 	}
+	holdStart := time.Now()
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
+		a.recordHold(time.Since(holdStart))
 	}()
 	for written := int64(0); written < size; {
 		n := min(size-written, int64(len(block)))

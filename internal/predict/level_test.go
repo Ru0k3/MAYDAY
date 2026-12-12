@@ -44,7 +44,7 @@ func TestRequiredTotal(t *testing.T) {
 // the same amount, so a change here must also re-tune the live-check recipe
 // and the dead-reckoning replay tests that pin these lines.
 func TestShippedCleanupBudget(t *testing.T) {
-	cfg := dca1620Budget(1 << 30)
+	cfg := dca1620Budget()
 	if got := cfg.Required.Cleanup; got != 3*time.Second {
 		t.Errorf("Cleanup = %s, want 3s", got)
 	}

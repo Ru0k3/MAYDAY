@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -76,7 +77,7 @@ func (a *app) candidates(gen int64) (manifest appclient.CleanupManifest, err err
 		}
 	}()
 
-	manifest = appclient.CleanupManifest{Generation: gen}
+	manifest = appclient.CleanupManifest{Generation: gen, BaseDir: a.dir}
 	for _, e := range entries {
 		if strings.HasPrefix(e.name, maydayDir+"/") {
 			continue // tombstones and quarantine are never candidates
@@ -133,10 +134,60 @@ type tombstone struct {
 }
 
 type tombstoned struct {
-	path  string // where the file was
-	trash string // where the tombstone put it
-	size  int64
-	inode uint64
+	path    string // where the file was
+	trash   string // where the tombstone put it
+	size    int64
+	inode   uint64
+	modTime time.Time
+	gen     int64 // checkpoint generation the file belongs to
+}
+
+// recordHold keeps one file-hold duration, bounded to the last 256, so the
+// grace can be derived from recent measurements instead of a picked number.
+func (a *app) recordHold(d time.Duration) {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	a.holdSamples = append(a.holdSamples, d)
+	if len(a.holdSamples) > 256 {
+		a.holdSamples = append([]time.Duration(nil), a.holdSamples[len(a.holdSamples)-256:]...)
+	}
+}
+
+// p99Hold is the 99th percentile of the recorded file-hold durations. It
+// reports false while fewer than 10 samples exist, so an early cleanup
+// cannot derive a grace from one or two holds.
+func (a *app) p99Hold() (p99 time.Duration, n int, ok bool) {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	n = len(a.holdSamples)
+	if n < 10 {
+		return 0, n, false
+	}
+	sorted := append([]time.Duration(nil), a.holdSamples...)
+	slices.Sort(sorted)
+	// 1-based ceil(0.99*n), as a 0-based index.
+	idx := (99*n+99)/100 - 1
+	idx = max(idx, 0)
+	if idx >= n {
+		idx = n - 1
+	}
+	return sorted[idx], n, true
+}
+
+// derivedGrace is the Section 10.3 grace: the p99 of the measured file-hold
+// durations plus a 1s buffer for p99 estimation error, the tail beyond p99,
+// and scheduling jitter. Replica lag and clock skew are zero here (one copy
+// on one host, durations on the monotonic clock). With too few samples the
+// configured grace is the conservative fallback. The result is capped at
+// 30s so the grace plus the delete pass always fits the 90s cleanup timeout.
+func (a *app) derivedGrace() (grace, p99 time.Duration, samples int) {
+	p99, n, ok := a.p99Hold()
+	if !ok {
+		return a.grace, 0, n
+	}
+	grace = p99 + time.Second
+	grace = min(grace, 30*time.Second)
+	return grace, p99, n
 }
 
 func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.CleanupResult, err error) {
@@ -218,33 +269,31 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 	pending := a.tombstone(root, byName, approved, gen, req.Roots, record)
 
 	// 2. Grace: readers already holding a file finish before it is removed.
-	// shortcut: a fixed short grace, because this workload keeps no long
-	// readers. Replace with measured p99 reader duration + clock skew when
-	// real reader timings exist (Section 10.3).
-	time.Sleep(a.grace)
+	// The grace is derived from the measured p99 file-hold duration
+	// (Section 10.3), not a picked number; with too few samples the
+	// configured grace is the fallback.
+	grace, p99, samples := a.derivedGrace()
+	log.Printf("cleanup %s: grace=%s (p99 hold=%s, samples=%d)", req.Lease.ID, grace, p99, samples)
+	time.Sleep(grace)
 
-	// 3. Revalidate the lease, generation and inode, then delete.
+	// 3. Revalidate the lease, generation, open handles and inode at the
+	// last second, then delete. Anything uncertain is restored, not deleted.
 	deleted := map[string]int64{}
-	for _, t := range pending {
+	for i, t := range pending {
 		if !req.Lease.ExpiresAt.After(time.Now()) {
 			record(t.path, t.size, t.inode, "aborted-lease-expired")
+			// An aborted cleanup must not strand files in trash: restore
+			// everything still waiting, including this one.
+			for _, rest := range pending[i:] {
+				action := restore(root, rest)
+				record(rest.path, rest.size, rest.inode, action)
+			}
 			break
 		}
-		info, err := root.Lstat(t.trash)
-		if err != nil || inode(info) != t.inode || !info.Mode().IsRegular() {
-			if err == nil && inode(info) == t.inode {
-				_ = root.Rename(t.trash, t.path) // un-tombstone
-			}
-			record(t.path, t.size, t.inode, "restored")
-			continue
+		if a.deleteOne(root, t, record) {
+			result.UnlinkedBytes += t.size
+			deleted[filepath.Join(a.dir, t.trash)] = t.size
 		}
-		if err := root.Remove(t.trash); err != nil {
-			record(t.path, t.size, t.inode, "delete-failed")
-			continue
-		}
-		record(t.path, t.size, t.inode, "deleted")
-		result.UnlinkedBytes += t.size
-		deleted[filepath.Join(a.dir, t.trash)] = t.size
 	}
 
 	result.HeldOpenBytes = heldOpenBytes(deleted)
@@ -256,6 +305,89 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 	log.Printf("cleanup %s: candidates=%d unlinked=%d held=%d reclaimed=%d",
 		req.Lease.ID, result.CandidateBytes, result.UnlinkedBytes, result.HeldOpenBytes, result.ReclaimedBytes)
 	return result, nil
+}
+
+// restore renames a tombstoned file back to its original path. It returns
+// the audit action to record: "trash-lost" when the trash entry is gone,
+// "trash-changed" when a different file now sits at the trash path (left
+// alone), "restored" when the rename happened, "restore-failed" when it
+// did not.
+func restore(root *os.Root, t tombstoned) string {
+	info, err := root.Lstat(t.trash)
+	if err != nil {
+		return "trash-lost"
+	}
+	if inode(info) != t.inode || info.Size() != t.size || !info.ModTime().Equal(t.modTime) {
+		return "trash-changed"
+	}
+	if err := root.Rename(t.trash, t.path); err != nil {
+		return "restore-failed"
+	}
+	return "restored"
+}
+
+// heldOpen reports whether any file descriptor in this process refers to
+// path. A reader still holding a tombstoned file means the grace did not
+// cover it; the file is restored, not deleted.
+func heldOpen(path string) bool {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err != nil || target != path {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// deleteOne revalidates one tombstoned file at the last second and deletes
+// it. It returns true when the file was unlinked. Anything uncertain — a
+// superseded generation, a reader still holding the file, a changed trash
+// entry — is restored instead of deleted (Section 10.1).
+func (a *app) deleteOne(
+	root *os.Root, t tombstoned,
+	record func(path string, size int64, ino uint64, action string),
+) bool {
+	// Generation: the checkpoint that authorised this file must still be
+	// the verified one. A superseded generation kills the approval.
+	a.checkMu.Lock()
+	status, ok := a.checkpoints[t.gen]
+	a.checkMu.Unlock()
+	if !ok || status.State != stateDone {
+		action := restore(root, t)
+		record(t.path, t.size, t.inode, action)
+		return false
+	}
+	// Open handles: a reader still holding the file outlived the grace.
+	if heldOpen(filepath.Join(a.dir, t.trash)) {
+		action := restore(root, t)
+		if action == "restored" {
+			action = "restored-held-open"
+		}
+		record(t.path, t.size, t.inode, action)
+		return false
+	}
+	// The trash entry must still be the tombstoned file. Inode alone is not
+	// proof: filesystems recycle inode numbers, so a replaced entry can
+	// carry the same inode. Size and modTime must match too, the same
+	// triple the tombstone step checks.
+	info, err := root.Lstat(t.trash)
+	if err != nil || inode(info) != t.inode || info.Size() != t.size ||
+		!info.ModTime().Equal(t.modTime) || !info.Mode().IsRegular() {
+		action := restore(root, t)
+		record(t.path, t.size, t.inode, action)
+		return false
+	}
+	if err := root.Remove(t.trash); err != nil {
+		record(t.path, t.size, t.inode, "delete-failed")
+		return false
+	}
+	record(t.path, t.size, t.inode, "deleted")
+	return true
 }
 
 // tombstone moves each approved candidate into trash, skipping anything
@@ -274,7 +406,7 @@ func (a *app) tombstone(root *os.Root, byName map[string]tarEntry,
 		if err != nil || !info.Mode().IsRegular() || hardLinked(info) {
 			continue
 		}
-		if !underRoots(roots, a.dir, name) {
+		if !appclient.CandidateUnderRoots(roots, a.dir, name) {
 			record(name, info.Size(), inode(info), "skipped-outside-roots")
 			continue
 		}
@@ -286,35 +418,17 @@ func (a *app) tombstone(root *os.Root, byName map[string]tarEntry,
 		if err := root.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
 			continue
 		}
-		record(name, info.Size(), inode(info), "tombstoned")
 		if err := root.Rename(name, trash); err != nil {
+			record(name, info.Size(), inode(info), "tombstone-failed")
 			continue
 		}
-		pending = append(pending, tombstoned{path: name, trash: trash, size: info.Size(), inode: inode(info)})
+		record(name, info.Size(), inode(info), "tombstoned")
+		pending = append(pending, tombstoned{
+			path: name, trash: trash, size: info.Size(),
+			inode: inode(info), modTime: info.ModTime(), gen: gen,
+		})
 	}
 	return pending
-}
-
-// underRoots reports whether the app-relative candidate resolves inside one
-// of the Policy's cleanup roots. Only the app can do this check: the
-// controller sees app-relative paths, while the roots are absolute and only
-// the app knows its own directory. An empty root list means the Policy sets
-// no bound, so everything the app offers is allowed.
-func underRoots(roots []string, dir, name string) bool {
-	if len(roots) == 0 {
-		return true
-	}
-	resolved := filepath.Join(dir, name)
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		clean := filepath.Clean(root)
-		if resolved == clean || strings.HasPrefix(resolved, clean+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
 }
 
 // heldOpenBytes counts bytes whose name is gone but a process still holds the

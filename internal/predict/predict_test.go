@@ -376,16 +376,19 @@ func TestEstimateValueAge(t *testing.T) {
 	}
 }
 
+// dca1620Threshold is the 1 GiB limit the dca1620 budget mirror is sized for.
+const dca1620Threshold = 1 << 30
+
 // dca1620Budget mirrors the controller's warningConfig (Pause 1ms, Cleanup 3s
 // measured; Checkpoint 10s, Verify 5s, Buffer 10s, margin 10s estimates;
 // Upload sized from the 8.9 ms/MiB measurement). For a 1 GiB threshold the
 // required budget is 37.1146s and the warning band ends at 47.1146s.
-func dca1620Budget(threshold int64) WarningConfig {
+func dca1620Budget() WarningConfig {
 	return WarningConfig{
 		Required: Required{
 			Pause:      time.Millisecond,
 			Checkpoint: 10 * time.Second,
-			Upload:     UploadDuration(threshold),
+			Upload:     UploadDuration(dca1620Threshold),
 			Verify:     5 * time.Second,
 			Cleanup:    3 * time.Second,
 			Buffer:     10 * time.Second,
@@ -401,7 +404,7 @@ func TestDeadReckoningEscalatesLevel(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
-	cfg := dca1620Budget(1 << 30)
+	cfg := dca1620Budget()
 
 	t.Run("reading looks normal, projection warns", func(t *testing.T) {
 		est := Estimate([]Sample{{at(0), 800 * mib}, {at(10), 820 * mib}}, 1<<30, at(70), 2*time.Minute, 2*time.Minute)
@@ -457,7 +460,7 @@ func TestSustainedFillProjectionBridgesWarning(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	// 5s polls from t=-90s to t=150s. The value steps 180 MiB every 90s:
 	// 464 MiB until t=0, 644 MiB until t=90, 824 MiB after.
@@ -651,7 +654,7 @@ func TestSustainedFillSensorStepDoesNotBurst(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	series := func(end int) []Sample {
 		var samples []Sample
@@ -748,7 +751,7 @@ func TestSustainedFillSecondJumpDoesNotBurst(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	series := func(end int) []Sample {
 		var samples []Sample
@@ -842,7 +845,7 @@ func TestSustainedFillSecondJumpDoesNotBurst(t *testing.T) {
 func TestV4LiveRunSecondJumpDoesNotBurst(t *testing.T) {
 	base := time.Date(2026, 12, 9, 3, 39, 8, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	series := func(end int) []Sample {
 		var samples []Sample
@@ -920,7 +923,7 @@ func TestSlopeDoesNotCollapseTTEAfterStep(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	series := func(end int) []Sample {
 		var samples []Sample
@@ -1024,7 +1027,7 @@ func TestSlopeDoesNotCollapseTTEAfterStep(t *testing.T) {
 func TestV5LiveRunJump10SlopeDoesNotCollapseTTE(t *testing.T) {
 	base := time.Date(2026, 12, 9, 4, 20, 40, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 	const jump = int64(98222080)
 
 	series := func(end int) []Sample {
@@ -1102,7 +1105,7 @@ func TestEarlyBurstStillCritical(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	var samples []Sample
 	for s := 0; s <= 180; s += 5 {
@@ -1142,7 +1145,7 @@ func TestGenuineBurstStillCritical(t *testing.T) {
 	const mib = int64(1 << 20)
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	threshold := int64(1 << 30)
-	cfg := dca1620Budget(threshold)
+	cfg := dca1620Budget()
 
 	var samples []Sample
 	for s := 0; s <= 360; s += 5 {

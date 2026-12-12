@@ -601,6 +601,17 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 				fmt.Sprintf("generation %d: candidate for workload %q, not %q", gen, c.WorkloadID, pod.UID))
 			continue
 		}
+		// The manifest's base directory lets the controller check root
+		// membership itself, so an app that offers candidates outside
+		// the roots without enforcing them cannot get them approved.
+		// A manifest without an absolute base directory keeps the old
+		// behaviour: the roots ride along and the app enforces them.
+		if len(policy.Spec.CleanupRoots) > 0 && filepath.IsAbs(manifest.BaseDir) &&
+			!appclient.CandidateUnderRoots(policy.Spec.CleanupRoots, manifest.BaseDir, c.Path) {
+			r.event(policy, corev1.EventTypeWarning, "CleanupCandidateRejected",
+				fmt.Sprintf("generation %d: candidate %q resolves outside the cleanup roots", gen, c.Path))
+			continue
+		}
 		approved = append(approved, c)
 	}
 
@@ -615,10 +626,10 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		IncidentID: fmt.Sprintf("%s/cleanup/%d", policy.UID, gen),
 		Lease:      lease,
 		Candidates: approved,
-		// The roots ride along for the app to enforce: the controller only
-		// sees app-relative paths, while the roots are absolute and only
-		// the app knows its own directory. An app that ignores Roots is
-		// not bounded by the controller (docs/BUILD-NOTES.md, step 7).
+		// The roots ride along for the app to enforce at execution time
+		// too: the controller already refused out-of-roots candidates
+		// when the manifest reported a base directory, and the app
+		// re-checks against its own directory before tombstoning.
 		Roots: policy.Spec.CleanupRoots,
 	})
 	if err != nil {
@@ -688,6 +699,17 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 	}
 	after := status.ObservedUsageBytes
 	if after >= status.CleanupUsageBeforeBytes {
+		// No drop observed. When the app reported zero reclaimed bytes
+		// there is no drop to wait for: the files are already unlinked
+		// (or there was nothing to delete), so waiting would hold the Pod
+		// paused forever — Recovery and the next generation both need
+		// CleanupMeasured. Accept the app's zero and mark it measured.
+		// When the app reported more than zero, the Summary sample is
+		// just stale (it steps ~90s) and the drop is still coming.
+		if status.LastCleanupReport.ReclaimedBytes == 0 {
+			status.CleanupMeasured = true
+			*changed = true
+		}
 		return
 	}
 	// The Summary API is the headline number; the app's unlinked bytes are
@@ -901,37 +923,92 @@ func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.Storag
 // policiesForPod maps a Pod change to the Policies that select it, so a new or
 // replaced Pod is picked up without waiting for the next poll.
 //
-// shortcut: this lists every Policy in the namespace and evaluates each
-// selector per Pod event — O(Policies) per event. A field indexer cannot
-// express "selector matches these labels", so the list stays until the
-// Policy count grows past lab scale (tens of Policies per namespace).
+// The candidates come from the field index on spec.selector.matchLabels
+// (policySelectorIndex): one index lookup per Pod label, plus the
+// expressions-only bucket. A Policy whose matchLabels share no entry with
+// the Pod cannot match it, so it is never listed. Every candidate is still
+// verified against its full selector before it is enqueued — the index only
+// narrows the set, it never decides a match. If a lookup fails (the index
+// is not registered), nothing is enqueued and the Pod is picked up on the
+// next poll instead.
 func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return nil
 	}
-	policies := &storagev1alpha1.StorageCheckpointPolicyList{}
-	if err := r.List(ctx, policies, client.InNamespace(pod.Namespace)); err != nil {
-		return nil
+	keys := make([]string, 0, len(pod.Labels)+1)
+	keys = append(keys, policySelectorExpressionsOnly)
+	for k, v := range pod.Labels {
+		keys = append(keys, k+"="+v)
 	}
+	seen := make(map[types.NamespacedName]struct{})
 	var requests []reconcile.Request
-	for i := range policies.Items {
-		policy := &policies.Items[i]
-		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
-		// An empty selector matches every Pod; Reconcile rejects it, so do
-		// not enqueue it on every Pod event either.
-		if err != nil || selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
-			continue
+	for _, key := range keys {
+		policies := &storagev1alpha1.StorageCheckpointPolicyList{}
+		if err := r.List(ctx, policies, client.InNamespace(pod.Namespace), client.MatchingFields{policySelectorIndex: key}); err != nil {
+			return nil
 		}
-		requests = append(requests, reconcile.Request{
-			NamespacedName: types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name},
-		})
+		for i := range policies.Items {
+			policy := &policies.Items[i]
+			name := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
+			// An empty selector matches every Pod; Reconcile rejects it, so do
+			// not enqueue it on every Pod event either.
+			if err != nil || selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+				continue
+			}
+			requests = append(requests, reconcile.Request{NamespacedName: name})
+		}
 	}
 	return requests
 }
 
+// policySelectorIndex is the field index that lets policiesForPod find
+// candidate Policies without listing the whole namespace per Pod event.
+// A Policy is indexed under one key per matchLabels entry ("key=value"); a
+// Policy with no matchLabels but with matchExpressions is indexed under
+// policySelectorExpressionsOnly, and a Policy with an empty selector is
+// indexed under nothing, so it is never a candidate.
+const policySelectorIndex = "spec.selector.matchLabels"
+
+// policySelectorExpressionsOnly is the index key for Policies whose
+// selector has matchExpressions but no matchLabels. It carries no "=",
+// so it can never collide with a "key=value" label key: label keys and
+// values cannot contain "=".
+const policySelectorExpressionsOnly = "matchExpressions-only"
+
+// policySelectorIndexKeys returns the index keys for one Policy.
+func policySelectorIndexKeys(obj client.Object) []string {
+	policy, ok := obj.(*storagev1alpha1.StorageCheckpointPolicy)
+	if !ok {
+		return nil
+	}
+	selector := policy.Spec.Selector
+	if len(selector.MatchLabels) > 0 {
+		keys := make([]string, 0, len(selector.MatchLabels))
+		for k, v := range selector.MatchLabels {
+			keys = append(keys, k+"="+v)
+		}
+		return keys
+	}
+	if len(selector.MatchExpressions) > 0 {
+		return []string{policySelectorExpressionsOnly}
+	}
+	return nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *StorageCheckpointPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// The field index must be registered before the manager's cache
+	// starts, so Pod events can look Policies up by selector instead of
+	// listing the namespace.
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &storagev1alpha1.StorageCheckpointPolicy{}, policySelectorIndex, policySelectorIndexKeys); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&storagev1alpha1.StorageCheckpointPolicy{}).
 		Named("storagecheckpointpolicy").

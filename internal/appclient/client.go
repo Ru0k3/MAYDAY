@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -120,8 +121,35 @@ type CleanupCandidate struct {
 
 // CleanupManifest is the app's candidate list for a checkpoint generation.
 type CleanupManifest struct {
-	Generation int64              `json:"generation"`
+	Generation int64 `json:"generation"`
+	// BaseDir is the absolute directory the candidate paths are relative
+	// to, so the controller can check root membership before approving.
+	// Empty when the app does not report it; then the controller cannot
+	// check and the app-side enforcement is the only bound, as before.
+	BaseDir    string             `json:"baseDir,omitempty"`
 	Candidates []CleanupCandidate `json:"candidates"`
+}
+
+// CandidateUnderRoots reports whether the app-relative candidate path
+// resolves inside one of the Policy's cleanup roots. An empty root list
+// means the Policy sets no bound, so everything is allowed. The base
+// directory must be absolute: a relative one resolves against nothing and
+// never matches an absolute root, so callers check that first.
+func CandidateUnderRoots(roots []string, baseDir, path string) bool {
+	if len(roots) == 0 {
+		return true
+	}
+	resolved := filepath.Join(baseDir, path)
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		clean := filepath.Clean(root)
+		if resolved == clean || strings.HasPrefix(resolved, clean+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // CleanupLease freezes the candidate set while cleanup runs. If it expires,
@@ -138,9 +166,11 @@ type CleanupRequest struct {
 	Lease      CleanupLease       `json:"lease"`
 	Candidates []CleanupCandidate `json:"candidates"`
 	// Roots are the Policy's cleanup roots, for the app to enforce. The
-	// controller only sees app-relative candidate paths, while the roots
-	// are absolute and only the app knows its own directory, so the
-	// controller cannot decide membership itself.
+	// controller also checks membership itself when the manifest reports
+	// a base directory (CleanupManifest.BaseDir). An app that reports no
+	// base directory is bounded by its own enforcement only, and an app
+	// that lies about both can only be bounded by a sidecar
+	// (docs/BUILD-NOTES.md, step 7).
 	Roots []string `json:"roots,omitempty"`
 }
 

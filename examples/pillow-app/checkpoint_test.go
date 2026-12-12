@@ -61,7 +61,7 @@ func TestListFilesAndWriteTar(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := writeTar(&buf, a.dir, entries); err != nil {
+	if err := writeTar(&buf, a.dir, entries, nil); err != nil {
 		t.Fatal(err)
 	}
 	if int64(buf.Len()) != size {
