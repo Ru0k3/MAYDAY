@@ -188,9 +188,17 @@ func main() {
 
 	// The manager does not expose a kubernetes.Interface, and the kubelet
 	// Summary call needs a raw REST client, so this clientset is built from
-	// the manager's own config (shared, not a second config). Removing it
-	// would mean decoding the Summary JSON through the manager's typed
-	// client — a restructure, not a cleanup (audit 8).
+	// the manager's own config (shared, not a second config). It stays
+	// (audit 8, gap 3, Dec 10): the manager's typed client has no raw
+	// path — its SubResource Get decodes into a typed object and cannot
+	// fetch /api/v1/nodes/<node>/proxy/stats/summary as bytes — and the
+	// only alternative, hand-rolling rest.RESTClientFor, would duplicate
+	// client-go's own config defaults (GroupVersion, APIPath,
+	// NegotiatedSerializer) for a second client object anyway. The
+	// clientset holds no informers or cache, so its cost is one extra
+	// connection pool, not a second watch. Removing it for real would need
+	// controller-runtime to expose a raw REST client, or the Summary fetch
+	// to move out of this process — both out of v0.1 scope.
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "Failed to create clientset")

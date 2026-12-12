@@ -104,6 +104,68 @@ func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	}
 }
 
+// TestManageCleanupRejectsCandidatesOutsideRoots is the controller-side
+// root gate: when the manifest reports its base directory, a candidate
+// that resolves outside the Policy's roots is never sent for deletion,
+// even though the app marked it approved.
+func TestManageCleanupRejectsCandidatesOutsideRoots(t *testing.T) {
+	policy, pod, status := cleanupFixture()
+	policy.Spec.CleanupRoots = []string{"/data/output"}
+	app := &cleanupApp{
+		manifest: appclient.CleanupManifest{
+			Generation: 1,
+			BaseDir:    "/data",
+			Candidates: []appclient.CleanupCandidate{
+				{CleanupID: "a", WorkloadID: testPodUID, Path: "output/keep.jpg", Generation: 1, Approved: true, SizeBytes: 100},
+				{CleanupID: "b", WorkloadID: testPodUID, Path: "cache/drop.jpg", Generation: 1, Approved: true, SizeBytes: 200},
+			},
+		},
+		result: appclient.CleanupResult{CandidateBytes: 100, UnlinkedBytes: 100, ReclaimedBytes: 100},
+	}
+	r := &StorageCheckpointPolicyReconciler{App: app}
+	changed := false
+	r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
+
+	if len(app.sent) != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", len(app.sent))
+	}
+	sent := app.sent[0]
+	if len(sent.Candidates) != 1 || sent.Candidates[0].Path != "output/keep.jpg" {
+		t.Fatalf("sent candidates = %+v, want only output/keep.jpg", sent.Candidates)
+	}
+	if status.CleanupState != stateDone {
+		t.Fatalf("cleanup state = %q, want done", status.CleanupState)
+	}
+}
+
+// TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour: a manifest that
+// reports no base directory, or a relative one the controller cannot
+// resolve against absolute roots, cannot be checked — so its approved
+// candidates are sent as before and the app enforces the roots.
+func TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour(t *testing.T) {
+	for _, baseDir := range []string{"", "data"} {
+		policy, pod, status := cleanupFixture()
+		policy.Spec.CleanupRoots = []string{"/data/output"}
+		app := &cleanupApp{
+			manifest: appclient.CleanupManifest{
+				Generation: 1,
+				BaseDir:    baseDir,
+				Candidates: []appclient.CleanupCandidate{
+					{CleanupID: "a", WorkloadID: testPodUID, Path: "cache/drop.jpg", Generation: 1, Approved: true, SizeBytes: 200},
+				},
+			},
+			result: appclient.CleanupResult{CandidateBytes: 200, UnlinkedBytes: 200, ReclaimedBytes: 200},
+		}
+		r := &StorageCheckpointPolicyReconciler{App: app}
+		changed := false
+		r.manageCleanup(context.Background(), policy, status, pod, 1, &changed)
+
+		if len(app.sent) != 1 || len(app.sent[0].Candidates) != 1 {
+			t.Fatalf("baseDir %q: sent = %+v, want the candidate sent as before", baseDir, app.sent)
+		}
+	}
+}
+
 // TestManageCheckpointRetriesFailedCleanup keeps a verified generation's failed
 // cleanup reachable on later reconciles, so the attempt cap and a retry both work.
 func TestManageCheckpointRetriesFailedCleanup(t *testing.T) {
@@ -210,6 +272,37 @@ func TestVerifyReclamationUsesMeasuredDrop(t *testing.T) {
 	verifyReclamation(status, &changed)
 	if status.LastCleanupReport.ReclaimedBytes != 600 {
 		t.Fatalf("reclaimed shrank to %d", status.LastCleanupReport.ReclaimedBytes)
+	}
+}
+
+// TestVerifyReclamationAcceptsZeroReport is the zero-reclamation liveness
+// rule: when the app reported zero reclaimed bytes there is no Summary drop
+// to wait for, so the reclamation is measured at zero instead of holding
+// the Pod paused forever. When the app reported more than zero, a flat
+// Summary sample is just stale and the measurement keeps waiting.
+func TestVerifyReclamationAcceptsZeroReport(t *testing.T) {
+	zero := &storagev1alpha1.StorageCheckpointPolicyStatus{
+		CleanupState:            stateDone,
+		CleanupUsageBeforeBytes: 1000,
+		ObservedUsageBytes:      1000,
+		LastCleanupReport:       &storagev1alpha1.CleanupReport{ReclaimedBytes: 0},
+	}
+	changed := false
+	verifyReclamation(zero, &changed)
+	if !zero.CleanupMeasured || !changed {
+		t.Fatal("a zero report with a flat reading must be measured at zero")
+	}
+
+	positive := &storagev1alpha1.StorageCheckpointPolicyStatus{
+		CleanupState:            stateDone,
+		CleanupUsageBeforeBytes: 1000,
+		ObservedUsageBytes:      1000,
+		LastCleanupReport:       &storagev1alpha1.CleanupReport{ReclaimedBytes: 400},
+	}
+	changed = false
+	verifyReclamation(positive, &changed)
+	if positive.CleanupMeasured {
+		t.Fatal("a positive report with a flat reading must keep waiting for the drop")
 	}
 }
 

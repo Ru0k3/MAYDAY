@@ -33,8 +33,10 @@ const (
 	testImageName  = "a.jpg"
 	testImageNameB = "b.jpg"
 	testLeaseID    = "lease-1"
-	// testFileContent is the content written into the test image files.
-	testFileContent = "aaaa"
+	// testFileContent and testFileContentB are the contents written
+	// into the test image files.
+	testFileContent  = "aaaa"
+	testFileContentB = "bbbb"
 )
 
 func newTestApp(t *testing.T) (*app, *httptest.Server) {

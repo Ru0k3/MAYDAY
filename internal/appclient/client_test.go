@@ -28,8 +28,15 @@ import (
 	"time"
 )
 
-// Shared test fixture: the Pod IP used in endpoint URLs.
-const testPodIP = "10.0.0.1"
+// Shared test fixtures: the Pod IP used in endpoint URLs, and the base dir
+// and one of its roots for the cleanup-root checks.
+const (
+	testPodIP    = "10.0.0.1"
+	testBaseDir  = "/data"
+	testRootDir  = "/data/output"
+	testCacheRel = "cache/x.jpg"
+	testOutRel   = "output/x.jpg"
+)
 
 func TestEndpointURL(t *testing.T) {
 	tests := []struct {
@@ -67,6 +74,34 @@ func serverEndpoint(t *testing.T, raw string) Endpoint {
 		t.Fatal(err)
 	}
 	return Endpoint{PodIP: host, Port: int32(n)}
+}
+
+func TestCandidateUnderRoots(t *testing.T) {
+	tests := []struct {
+		name    string
+		roots   []string
+		baseDir string
+		path    string
+		want    bool
+	}{
+		{"no roots means no bound", nil, testBaseDir, testCacheRel, true},
+		{"empty roots means no bound", []string{}, testBaseDir, testCacheRel, true},
+		{"inside a root", []string{testRootDir}, testBaseDir, testOutRel, true},
+		{"exactly the root", []string{testRootDir}, testBaseDir, "output", true},
+		{"outside the roots", []string{testRootDir}, testBaseDir, testCacheRel, false},
+		{"sibling with a shared prefix is outside", []string{testRootDir}, testBaseDir, "output2/x.jpg", false},
+		{"second root matches", []string{testRootDir, "/data/cache"}, testBaseDir, testCacheRel, true},
+		{"empty root entry is skipped", []string{"", testRootDir}, testBaseDir, testOutRel, true},
+		{"dot-dot that escapes the root is outside", []string{testRootDir}, testBaseDir, "output/../../etc/passwd", false},
+		{"trailing slash on the root still matches", []string{"/data/output/"}, testBaseDir, testOutRel, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CandidateUnderRoots(tt.roots, tt.baseDir, tt.path); got != tt.want {
+				t.Errorf("CandidateUnderRoots(%v, %q, %q) = %v, want %v", tt.roots, tt.baseDir, tt.path, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestPauseAndResume(t *testing.T) {

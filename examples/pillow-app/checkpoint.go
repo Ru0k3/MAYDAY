@@ -150,7 +150,7 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 	pr, pw := io.Pipe()
 	hash := sha256.New()
 	go func() {
-		pw.CloseWithError(writeTar(io.MultiWriter(pw, hash), a.dir, entries))
+		pw.CloseWithError(writeTar(io.MultiWriter(pw, hash), a.dir, entries, a.recordHold))
 	}()
 	a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) { s.State = "uploading" })
 	_, err = client.PutObject(ctx, bucket, objectKey, pr, size, minio.PutObjectOptions{
@@ -316,7 +316,9 @@ func listFiles(dir string) ([]tarEntry, int64, error) {
 }
 
 // writeTar writes exactly the files listFiles saw, in the same order.
-func writeTar(w io.Writer, dir string, entries []tarEntry) error {
+// record, when set, receives how long each file was held open, so the
+// tombstone grace can be derived from measured reader durations.
+func writeTar(w io.Writer, dir string, entries []tarEntry, record func(time.Duration)) error {
 	tw := tar.NewWriter(w)
 	for _, e := range entries {
 		path := filepath.Join(dir, filepath.FromSlash(e.name))
@@ -324,6 +326,7 @@ func writeTar(w io.Writer, dir string, entries []tarEntry) error {
 		if err != nil {
 			return err
 		}
+		holdStart := time.Now()
 		info, err := f.Stat()
 		if err != nil {
 			return errors.Join(err, f.Close())
@@ -341,6 +344,9 @@ func writeTar(w io.Writer, dir string, entries []tarEntry) error {
 		}
 		if err := f.Close(); err != nil {
 			return err
+		}
+		if record != nil {
+			record(time.Since(holdStart))
 		}
 	}
 	return tw.Close()

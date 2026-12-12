@@ -156,11 +156,15 @@ pointed at a dead IP.
   not in a sidecar. Section 10.5 recommends the sidecar and Section 16.2 keeps
   placement open, so this is a recorded choice, not a settled answer. The app owns
   the single root it writes (`-dir`); the controller never widens it. `spec.cleanupRoots`
-  is enforced by the app, not the controller: manifest paths are app-relative while
-  the roots are absolute, and only the app knows its own directory, so the controller
-  sends the roots in the cleanup request and the app refuses candidates that resolve
-  outside them (audit fix, Dec 6). An app that ignores the roots is not bounded by
-  the controller; the root mapping belongs with the sidecar decision.
+  is enforced twice: the manifest now reports the app's base directory
+  (`baseDir`), so the controller resolves each candidate against it and refuses
+  anything outside the roots before approving (gap 1, Dec 10); the app still
+  re-checks against its own directory before tombstoning, using the same rule
+  (`appclient.CandidateUnderRoots`). A manifest without an absolute base
+  directory keeps the old behaviour — the roots ride along and only the app
+  enforces them. An app that lies about its base directory or its paths is
+  still not bounded by the controller; only a sidecar with filesystem access
+  could bound that, and that stays with the sidecar decision.
 - Contract spelling follows the guide: `GET /mayday/cleanupcandidates?generation=N`
   and `POST /mayday/cleanup`. The app classifies every file the verified checkpoint
   captured: `hard-linked`, `changed-since-checkpoint`, or `completed-output`. Only
@@ -289,6 +293,117 @@ node-wide API stall. The answer is no — Cleanup stays 3s.
 `TestShippedCleanupBudget` pins Cleanup at 3s and the 37.1146s /
 47.1146s / 94.2292s bands for a 1 GiB threshold, so a future change
 cannot move them silently.
+
+### Tombstone + Horizon deletion, finished (decision, 10 Dec 2026)
+
+The Section 10 deletion design was proposed on 2 Dec 2026 and built in
+step 7, but three of its pieces were placeholders. Audited 10 Dec 2026
+against the design (build guide Section 10) before building:
+
+- **Already there:** tombstone (rename to `.mayday/trash/<gen>/` on the
+  same filesystem, audit log in `.mayday/tombstones/<gen>-<lease>.jsonl`);
+  quarantine (the trash is the quarantine; restore is a rename back);
+  the lease as a fencing token (stable `<uid>/<gen>`, 2 min, expiry
+  checked, replay cache by lease ID); the manifest (only
+  checkpoint-linked, unchanged, non-hard-linked files approved);
+  filesystem-safe execution (`os.Root`, regular-file and nlink checks,
+  cleanup roots); reclamation verified through the Summary API
+  (`verifyReclamation`, Benchmark 5: E_cleanup 0.9166–0.99996).
+- **Missing, now built:**
+  - **Grace from measured p99s.** Was a fixed 2s, flagged `shortcut:`
+    in the code. The app now records how long each file is held open
+    (checkpoint reads in `writeTar`, image writes in `writeSized`),
+    keeps the last 256 durations, and derives the grace at cleanup
+    time: p99 + 1s buffer for estimation error, the tail beyond p99,
+    and scheduling jitter. Replica lag and clock skew are zero here
+    (one copy on one host, durations on the monotonic clock). With
+    fewer than 10 samples the configured `-cleanup-grace` (2s) is the
+    fallback; the result is capped at 30s so the grace plus the delete
+    pass always fits the 90s cleanup timeout. The derived grace is
+    logged per cleanup.
+  - **Last-second revalidation: generation + open handles.** The
+    delete pass already checked the lease and the trash inode. It now
+    also re-checks that the checkpoint for the file's generation is
+    still the verified one, and that no file descriptor in the app
+    still holds the trash path (`/proc/self/fd`); a held-open file is
+    restored, not deleted. Anything uncertain is restored.
+  - **Abort un-tombstones.** A lease expiring mid-cleanup used to
+    `break` and strand the remaining files in trash forever (the
+    manifest skips `.mayday/` paths, so no later cleanup revisits
+    them). It now restores everything still waiting.
+  - **Accurate audit labels.** A revalidation failure used to record
+    "restored" even when no rename happened. The log now says
+    "trash-lost" (entry gone), "trash-changed" (a different file at
+    the trash path, left alone), "restored-held-open", or "restored"
+    only when the rename really happened. A failed tombstone rename
+    is "tombstone-failed", not "tombstoned".
+  - **Zero-reclamation liveness.** `verifyReclamation` only marked a
+    cleanup measured when the Summary API showed a drop. A cleanup
+    that reclaimed zero bytes (empty candidate set, or everything
+    held open) therefore never became measured — and Recovery and the
+    next generation both need `CleanupMeasured`, so the Pod stayed
+    paused forever. A zero report is now accepted as measured at zero;
+    a positive report still waits for the Summary drop (the sample is
+    just stale, it steps ~90s).
+- **Deliberately not built:** generation-bump on reactivation — the
+  race it defeats cannot happen here (the rename removes the path,
+  and `writeMu` quiesces all readers and writers during cleanup); the
+  open-handle check covers the residual case. Refcount tracking — the
+  open-handle check is the runtime equivalent for this app. Sidecar
+  placement / dedicated identity (Section 10.5 PROPOSED) — v0.1 does
+  cleanup in the app, by design. Mount-boundary enforcement —
+  `os.OpenRoot` confines to the root; crossing a mount inside the root
+  is not enforced (the app dir is an emptyDir, one mount in practice).
+  E_cleanup as a status field — it is derivable from the four reported
+  numbers; CRD churn is not justified.
+
+New tests: `TestP99Hold`, `TestDerivedGraceFromMeasuredHolds`,
+`TestCleanupRestoresHeldOpenFile`, `TestCleanupRestoresOnLeaseExpiry`,
+`TestDeleteOneRestoresSupersededGeneration`,
+`TestDeleteOneLeavesChangedTrashAlone` (pillow-app),
+`TestVerifyReclamationAcceptsZeroReport` (controller). Controller
+coverage 88.7% → 89.1%; predict 93.6% unchanged.
+
+### Live validation of the deletion change (InstaBox, 10 Dec 2026, manager v21)
+
+One run, same recipe as the v6 live checks (pillow-app, 1 GiB limit,
+5s poll, prefill 70 MiB, fill 0.85 MiB/s, policy only after the
+prefill was in the first sample). Manager v21 + pillow-app
+`deletion1` rebuilt from the f338a3b tree. All success criteria met.
+
+- **Derived grace, live:** app log `grace=1.075060054s (p99
+  hold=75.060054ms, samples=256)` — p99 + 1s, not the old fixed 2s.
+- **Warning poll 17:31:47Z:** reading 1,004,044,288 B (957.5 MiB),
+  velocity 884,884 B/s (0.844 MB/s, step rate), age 35.29s,
+  projected TTE 43.48s. The estimator fired on projection alone (the
+  reading sat unchanged for 35s while projected TTE fell 78.61s →
+  43.48s). The reading-alone TTE was 78.77s — Notice, not Normal: the
+  triggering step (+98.2 MiB) landed above the 907.5–943.9 MiB
+  window, the same sensitivity case as laptop run 2. The estimator
+  and the bands are unchanged by this change, so this is the known
+  recipe sensitivity, not a regression.
+- **Four-number report:** candidates 1,034,210,401, unlinked
+  1,034,210,401, heldOpen 0, reclaimed (app estimate)
+  1,034,210,401. **Measured reclamation:** 1,004,044,288 −
+  327,680 = 1,003,716,608, `CleanupMeasured=true` — the app's
+  estimate was replaced by the Summary drop, as designed.
+  E_cleanup ≈ 0.9705 (the gap is the known Summary lag: the manifest
+  is the app's filesystem view, the reading lags it by up to a
+  sensor step).
+- **Tombstone audit:** 1,162 lines = 581 `tombstoned` + 581
+  `deleted`, zero `restored`, `restored-held-open`, `trash-lost`,
+  `trash-changed`, `aborted-lease-expired`. Tombstone→delete gap
+  ~1.12s, consistent with the 1.075s grace.
+- **Phase path:** Normal → Notice (5s) → Normal → Notice →
+  Warning (17:31:47, pause) → Critical (17:31:54) → Recovery
+  (17:32:35, resume) → Normal (17:33:07). Checkpoint gen 1
+  verified at `restore`, 1,034,628,096 B. Write rate ~1 per 5s poll.
+  No errors in manager or app logs.
+- **Minor observations, not failures:** `tteSeconds` was null for
+  two polls just before the triggering step (cause not established,
+  self-recovered at the fresh step); a transient post-recovery
+  Notice 17:34:22–27Z as the sensor caught the resumed fill, back
+  to Normal in 5s.
 
 ### Dead reckoning on the 90s sensor (fix/dead-reckoning)
 
@@ -992,7 +1107,7 @@ controller sizes Upload per reconcile from the measured 8.9 ms/MiB
 |---|---|
 | 0. Tool check | done |
 | 1. Scaffold + CRD types | done |
-| 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail |
+| 2. v1 watch and log | done: selector-matched Pods from cache, per-node Summary poll at the Policy interval, bounded history keyed by Pod UID, worst Pod in status, events + logs for per-Pod detail. Pod events map to Policies through a field index on `spec.selector.matchLabels` (gap 2, Dec 10), so no full Policy list is read per Pod event; matchExpressions-only Policies go through an expressions bucket and every candidate is verified against its full selector. The second clientset stays by design (gap 3, Dec 10): the manager's typed client has no raw path for the node-proxy Summary call, and hand-rolling one would duplicate client-go's config defaults. |
 | 3. Prediction (algorithm A) | done: `internal/predict` computes the latest-pair slope and TTE; status carries velocity, TTE, quality, sample count, measurement time and window. A synthetic replay test passes. Superseded at step 10: the shipped estimator is C (least-squares over six intervals) plus the burst check. |
 | 4. State machine + warning levels | done: `predict.NextLevel` applies the Section 6 warning rule (`TTE <= T_required + margin`) with immediate escalation and 1.5x / 3x hysteresis on de-escalation; `status.phase` is published and events fire only on transitions. A live filler on k3d reached Notice then Critical. Only the Pod-limit risk path is wired; node pressure and the action cooldowns wait for Sections 5.2 and 8-10. Upload in `warningConfig` is sized per reconcile from measured throughput (8.9 ms/MiB, Benchmark 2); Pause and Cleanup are measured at 0.87ms and 2.06s (step 7 timing runs) and budgeted at 1ms and 3s. Checkpoint, Verify, Buffer and the margin remain estimates. |
 | 5. Pause / resume | done: the controller calls the app contract on phase transitions (pause at Warning or worse, resume at Normal, Recovery stays paused); `examples/pillow-app` implements pause/resume with the readiness split and a burst writer. Live check on k3d: the Pod stopped filling, stayed Running with 0 restarts, `/readyz` 503, `/healthz` 200. |
