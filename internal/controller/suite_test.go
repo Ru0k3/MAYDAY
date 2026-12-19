@@ -39,6 +39,8 @@ import (
 // Shared test fixtures: Pod identity, endpoint, and expected actions.
 const (
 	testAppName       = "app"
+	testAppLabel      = "mayday-test"
+	testNamespace     = "default"
 	testPodIP         = "10.0.0.1"
 	testPodUID        = "pod-uid"
 	testOtherPodUID   = "other-uid"

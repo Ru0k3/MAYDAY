@@ -65,7 +65,7 @@ func (s *stubEvents) Eventf(_ runtime.Object, _ runtime.Object, eventType, reaso
 var _ = Describe("StorageCheckpointPolicy Controller", func() {
 	const (
 		policyName = "test-policy"
-		namespace  = "default"
+		namespace  = testNamespace
 	)
 
 	ctx := context.Background()
@@ -82,7 +82,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: namespace,
-				Labels:    map[string]string{testAppName: "mayday-test"},
+				Labels:    map[string]string{testAppName: testAppLabel},
 			},
 			Spec: corev1.PodSpec{
 				NodeName: "node-a",
@@ -103,7 +103,7 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		policy = &storagev1alpha1.StorageCheckpointPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
 			Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-				Selector: metav1.LabelSelector{MatchLabels: map[string]string{testAppName: "mayday-test"}},
+				Selector: metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppLabel}},
 				Storage: storagev1alpha1.StorageRef{
 					Bucket: "mayday-checkpoints", Endpoint: "http://rgw", CredentialsSecret: "creds",
 				},

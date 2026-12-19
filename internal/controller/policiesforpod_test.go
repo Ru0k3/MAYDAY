@@ -70,7 +70,7 @@ func testPolicy(name, namespace string, selector metav1.LabelSelector) *storagev
 // Pod (enqueued once), a matchExpressions-only policy (found through the
 // expressions bucket), and policies in another namespace (never).
 func TestPoliciesForPodFindsOnlySelectorsThatMatch(t *testing.T) {
-	ns := "default"
+	ns := testNamespace
 	policies := []*storagev1alpha1.StorageCheckpointPolicy{
 		testPolicy("web", ns, metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppWeb}}),
 		testPolicy("web-api", ns, metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppWeb, testLabelTier: testTierAPI}}),
@@ -123,10 +123,10 @@ func TestPoliciesForPodFindsOnlySelectorsThatMatch(t *testing.T) {
 // is picked up on the next poll instead. This must not panic.
 func TestPoliciesForPodWithoutIndexEnqueuesNothing(t *testing.T) {
 	policies := []*storagev1alpha1.StorageCheckpointPolicy{
-		testPolicy("web", "default", metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppWeb}}),
+		testPolicy("web", testNamespace, metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppWeb}}),
 	}
 	r := &StorageCheckpointPolicyReconciler{Client: policiesForPodClient(t, false, policies...)}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default", Labels: map[string]string{testAppName: testAppWeb}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: testNamespace, Labels: map[string]string{testAppName: testAppWeb}}}
 	if got := r.policiesForPod(context.Background(), pod); len(got) != 0 {
 		t.Fatalf("requests = %v, want none without the index", got)
 	}
@@ -136,7 +136,7 @@ func TestPoliciesForPodWithoutIndexEnqueuesNothing(t *testing.T) {
 // per matchLabels entry, the expressions-only key when there are no
 // matchLabels, and no keys for an empty selector.
 func TestPolicySelectorIndexKeys(t *testing.T) {
-	policy := testPolicy("p", "default", metav1.LabelSelector{
+	policy := testPolicy("p", testNamespace, metav1.LabelSelector{
 		MatchLabels: map[string]string{testAppName: testAppWeb, testLabelTier: testTierAPI},
 	})
 	keys := policySelectorIndexKeys(policy)
@@ -144,7 +144,7 @@ func TestPolicySelectorIndexKeys(t *testing.T) {
 		t.Fatalf("keys = %v, want the two matchLabels entries", keys)
 	}
 
-	expr := testPolicy("p", "default", metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+	expr := testPolicy("p", testNamespace, metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
 		{Key: testLabelTier, Operator: metav1.LabelSelectorOpNotIn, Values: []string{testTierAPI}},
 	}})
 	keys = policySelectorIndexKeys(expr)
@@ -152,7 +152,7 @@ func TestPolicySelectorIndexKeys(t *testing.T) {
 		t.Fatalf("keys = %v, want only the expressions-only key", keys)
 	}
 
-	empty := testPolicy("p", "default", metav1.LabelSelector{})
+	empty := testPolicy("p", testNamespace, metav1.LabelSelector{})
 	if keys := policySelectorIndexKeys(empty); len(keys) != 0 {
 		t.Fatalf("keys = %v, want none for an empty selector", keys)
 	}

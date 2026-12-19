@@ -61,9 +61,9 @@ func TestPauseResumeFailureRequeuesFast(t *testing.T) {
 				t.Fatal(err)
 			}
 			policy := &storagev1alpha1.StorageCheckpointPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default", UID: types.UID("uid-1")},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: testNamespace, UID: types.UID("uid-1")},
 				Spec: storagev1alpha1.StorageCheckpointPolicySpec{
-					Selector:     metav1.LabelSelector{MatchLabels: map[string]string{testAppName: "mayday-test"}},
+					Selector:     metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppLabel}},
 					PollInterval: "11s",
 					AppEndpoint:  storagev1alpha1.AppEndpoint{Port: 8080},
 				},
@@ -75,8 +75,8 @@ func TestPauseResumeFailureRequeuesFast(t *testing.T) {
 			}
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "app-0", Namespace: "default", UID: types.UID(testPodUID),
-					Labels: map[string]string{testAppName: "mayday-test"},
+					Name: "app-0", Namespace: testNamespace, UID: types.UID(testPodUID),
+					Labels: map[string]string{testAppName: testAppLabel},
 				},
 				Spec: corev1.PodSpec{
 					NodeName: "node-a",
@@ -105,7 +105,7 @@ func TestPauseResumeFailureRequeuesFast(t *testing.T) {
 				App: &fakeApp{err: tc.appErr},
 			}
 			result, err := r.Reconcile(context.Background(), reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: "test-policy", Namespace: "default"},
+				NamespacedName: types.NamespacedName{Name: "test-policy", Namespace: testNamespace},
 			})
 			if err != nil {
 				t.Fatal(err)
