@@ -272,7 +272,8 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	log := logf.FromContext(ctx)
 	now := time.Now()
 
-	worst, usedBytes, found := r.worstPod(pods, 3*interval)
+	pick, found := r.selectWorst(policy, pods, interval)
+	worst, usedBytes := pick.pod, pick.usedBytes
 	status := policy.Status.DeepCopy()
 
 	// No Pod selected: the incident ends with the Pod. Clearing the status
@@ -301,20 +302,11 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		}
 		status.ObservedUsageBytes = usedBytes
 
-		samples := make([]predict.Sample, len(window))
-		for i := range window {
-			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
-		}
-		threshold := thresholdBytes(policy, worst)
-		// A value is stale only when it has not changed for longer than
-		// one sensor refresh plus two polls. The timestamp is fresh on
-		// every fetch; what lags is the value, so the stale clock runs
-		// from the last value change, not the last fetch. The projection
-		// age caps at one refresh: a value that has sat unchanged for
-		// longer is carried forward at most one refresh, not indefinitely.
-		estimate := predict.Estimate(samples, threshold, now,
-			time.Duration(sensorRefreshSeconds)*time.Second+2*interval,
-			time.Duration(sensorRefreshSeconds)*time.Second)
+		threshold := pick.threshold
+		// selectWorst already estimated every matching Pod with the
+		// stale/projection rules documented there; reuse its estimate
+		// for the picked Pod instead of estimating twice.
+		estimate := pick.estimate
 		if estimate.ProjectedUsageBytes != usedBytes {
 			log.V(1).Info("Projected Pod storage forward to now",
 				"pod", worst.Name, "projectedBytes", estimate.ProjectedUsageBytes,
@@ -730,10 +722,12 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 // on the next tick — the normal poll interval is the backoff — instead of
 // being forgotten until the next transition.
 //
-// shortcut: only the worst Pod is acted on, and only it is resumed. A
-// paused Pod that stops being the worst keeps its pause until it is the
-// worst Pod again; per-Pod action tracking needs per-Pod status, which v0.1
-// does not have.
+// shortcut: only the worst Pod is acted on, and only it is resumed. The
+// worst Pod is picked TTE-first (see rankBefore) with stickiness during an
+// active incident, so a paused Pod normally stays worst until its incident
+// finishes; if a Critical challenger with a much smaller TTE does take
+// over, the paused Pod keeps its pause until it is the worst Pod again.
+// Per-Pod action tracking needs per-Pod status, which v0.1 does not have.
 func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
@@ -861,32 +855,160 @@ func thresholdBytes(policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.
 	return limit
 }
 
-// worstPod picks by share of the Pod's ephemeral-storage limit, falling back
-// to absolute bytes when no limit is set. A stale sample cannot win: a gone or
-// replaced Pod must not keep status and actions pointed at a dead IP.
-func (r *StorageCheckpointPolicyReconciler) worstPod(pods []corev1.Pod, maxAge time.Duration) (corev1.Pod, int64, bool) {
-	var worst corev1.Pod
-	var worstUsed int64
-	worstRatio := -1.0
-	found := false
-	now := time.Now()
+// podRisk is one matching Pod's ranking inputs for one tick: its latest
+// reading, its estimate, and the level that estimate classifies to from
+// Normal (a non-worst Pod has no phase history of its own in v0.1).
+type podRisk struct {
+	pod       corev1.Pod
+	usedBytes int64
+	threshold int64
+	// ratio is usedBytes as a share of the Pod's ephemeral-storage limit,
+	// 0 when no limit is set.
+	ratio    float64
+	estimate predict.Result
+	// tte is the ranking time-to-threshold in seconds, nil when unknown
+	// (flat or falling usage, insufficient or stale data, no threshold).
+	// A Pod already at or over its threshold ranks with tte 0 even when
+	// the estimate itself reports no TTE (stale or thin data): the line
+	// is crossed on the reading we have. A Pod at 95% or more of its
+	// threshold with no estimate TTE ranks with a synthetic 60s (see
+	// selectWorst). Ranking only: status publishes the estimate's TTE.
+	tte   *float64
+	level predict.Level
+}
 
+// rankBefore reports whether a outranks b as the worst Pod. Priority 1 is
+// TTE, smallest first: time left is the real danger, percent full alone
+// picks a slow 90% Pod over a fast 70% Pod that hits the line first.
+// Priority 2 is most storage: highest share of limit, then more bytes,
+// then name, so equal-TTE ties and the no-TTE Pods (which rank after every
+// TTE Pod) still order deterministically.
+func rankBefore(a, b podRisk) bool {
+	if (a.tte == nil) != (b.tte == nil) {
+		return a.tte != nil
+	}
+	if a.tte != nil && *a.tte != *b.tte {
+		return *a.tte < *b.tte
+	}
+	if a.ratio != b.ratio {
+		return a.ratio > b.ratio
+	}
+	if a.usedBytes != b.usedBytes {
+		return a.usedBytes > b.usedBytes
+	}
+	return a.pod.Name < b.pod.Name
+}
+
+// selectWorst estimates every matching Pod and picks the worst by
+// rankBefore, with stickiness during an active incident (below). Sample
+// history already exists for every matching Pod — sample() appends per Pod
+// UID, not only for the previous worst — so estimating all of them is
+// in-memory arithmetic on data already held, no extra polling. A Pod whose
+// newest sample is older than three poll intervals cannot win: a gone or
+// replaced Pod must not keep status and actions pointed at a dead IP.
+func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) (podRisk, bool) {
+	now := time.Now()
+	var ranked []podRisk
 	for _, pod := range pods {
-		sample, ok := r.samples.latest(pod.UID)
-		if !ok || now.Sub(sample.Fetched) > maxAge {
+		latest, ok := r.samples.latest(pod.UID)
+		if !ok || now.Sub(latest.Fetched) > 3*interval {
 			continue
 		}
-		ratio := 0.0
-		if limit := podEphemeralLimit(pod); limit > 0 {
-			ratio = float64(sample.UsedBytes) / float64(limit)
+		window := r.samples.window(pod.UID)
+		samples := make([]predict.Sample, len(window))
+		for i := range window {
+			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
 		}
-		if !found || ratio > worstRatio ||
-			(ratio == worstRatio && (sample.UsedBytes > worstUsed ||
-				(sample.UsedBytes == worstUsed && pod.Name < worst.Name))) {
-			worst, worstUsed, worstRatio, found = pod, sample.UsedBytes, ratio, true
+		threshold := thresholdBytes(policy, pod)
+		// A value is stale only when it has not changed for longer than
+		// one sensor refresh plus two polls. The timestamp is fresh on
+		// every fetch; what lags is the value, so the stale clock runs
+		// from the last value change, not the last fetch. The projection
+		// age caps at one refresh: a value that has sat unchanged for
+		// longer is carried forward at most one refresh, not indefinitely.
+		estimate := predict.Estimate(samples, threshold, now,
+			time.Duration(sensorRefreshSeconds)*time.Second+2*interval,
+			time.Duration(sensorRefreshSeconds)*time.Second)
+		risk := podRisk{
+			pod:       pod,
+			usedBytes: latest.UsedBytes,
+			threshold: threshold,
+			estimate:  estimate,
+			tte:       estimate.TimeToThresholdSeconds,
+		}
+		if limit := podEphemeralLimit(pod); limit > 0 {
+			risk.ratio = float64(latest.UsedBytes) / float64(limit)
+		}
+		if threshold > 0 && estimate.ProjectedUsageBytes >= threshold {
+			zero := 0.0
+			risk.tte = &zero
+		}
+		// Guardrail: a Pod at 95% or more of its threshold with no TTE
+		// (flat right now, or data too thin/stale to estimate) is one
+		// burst away from the line, so ranking it behind a Pod with a
+		// 500s countdown reacts late. Give it a synthetic ranking TTE
+		// of 60s: behind real countdowns of 60s or less, ahead of larger
+		// ones and other no-TTE Pods. Ranking only — status keeps the
+		// estimate's real (nil) TTE, and the level below is classified
+		// from the real TTE, so the synthetic value never shows as a
+		// measurement and never makes the Pod Critical by itself.
+		if risk.tte == nil && threshold > 0 &&
+			estimate.ProjectedUsageBytes >= int64(0.95*float64(threshold)) {
+			synthetic := 60.0
+			risk.tte = &synthetic
+		}
+		risk.level = predict.NextLevel(predict.LevelNormal, predict.Risk{
+			UsageBytes:             estimate.ProjectedUsageBytes,
+			ThresholdBytes:         threshold,
+			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
+			Quality:                estimate.Quality,
+		}, warningConfig.ForSize(threshold))
+		ranked = append(ranked, risk)
+	}
+	if len(ranked) == 0 {
+		return podRisk{}, false
+	}
+
+	best := ranked[0]
+	for _, risk := range ranked[1:] {
+		if rankBefore(risk, best) {
+			best = risk
 		}
 	}
-	return worst, worstUsed, found
+
+	// Stickiness: TTE is a noisy estimate, so without this the worst Pod
+	// can flap tick to tick between two filling Pods and neither incident
+	// gets finished. While an incident is active for the status Pod
+	// (Warning/Critical phase, or a confirmed pause), it stays worst
+	// unless the challenger is Critical with a much smaller TTE: less
+	// than half the current Pod's TTE. A paused Pod's own TTE usually
+	// vanishes (the pause stops the fill), so a nil current TTE never
+	// yields while paused or checkpointing; it yields only when nothing
+	// is in progress for the current Pod and the challenger is Critical.
+	status := policy.Status
+	active := status.Phase == string(predict.LevelWarning) ||
+		status.Phase == string(predict.LevelCritical) || status.Paused
+	if !active || best.pod.Name == status.ObservedPod {
+		return best, true
+	}
+	for _, risk := range ranked {
+		if risk.pod.Name != status.ObservedPod {
+			continue
+		}
+		// A replacement Pod reusing the name is not the incident Pod:
+		// the pause confirmation is scoped by UID, so stickiness is too.
+		if status.Paused && status.PausedPodUID != string(risk.pod.UID) {
+			break
+		}
+		challengerWins := best.level == predict.LevelCritical && best.tte != nil &&
+			((risk.tte != nil && *best.tte < *risk.tte/2) ||
+				(risk.tte == nil && !status.Paused && status.CheckpointGeneration == 0))
+		if !challengerWins {
+			return risk, true
+		}
+		break
+	}
+	return best, true
 }
 
 // podEphemeralLimit is the Pod's effective ephemeral-storage budget: the
