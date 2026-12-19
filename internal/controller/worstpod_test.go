@@ -75,7 +75,10 @@ func TestWorstPodHigherUsageWinsDespiteName(t *testing.T) {
 	}
 }
 
-const testMB = 1000 * 1000
+const (
+	testMB = 1000 * 1000
+	podB   = "pod-b"
+)
 
 // mbPod is a Pod with a 1000MB ephemeral-storage limit.
 func mbPod(name string) corev1.Pod {
@@ -108,11 +111,11 @@ func TestSelectWorstTTEBeatsPercent(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{}
 	now := time.Now()
 	addSeriesMB(r, "pod-a", now, 880, 890, 900)
-	addSeriesMB(r, "pod-b", now, 100, 400, 700)
+	addSeriesMB(r, podB, now, 100, 400, 700)
 
 	pick, ok := r.selectWorst(&storagev1alpha1.StorageCheckpointPolicy{},
-		[]corev1.Pod{mbPod("pod-a"), mbPod("pod-b")}, time.Minute)
-	if !ok || pick.pod.Name != "pod-b" {
+		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
+	if !ok || pick.pod.Name != podB {
 		t.Fatalf("selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 	if pick.tte == nil || *pick.tte < 9 || *pick.tte > 11 {
@@ -184,10 +187,10 @@ func TestSelectWorstEqualTTEMostStorageWins(t *testing.T) {
 	// Both grow at 2MB/s with 200MB left: TTE 100s each. Pod A is 80% of
 	// its 1000MB limit, Pod B 60% of its 500MB limit.
 	addSeriesMB(r, "pod-a", now, 760, 780, 800)
-	addSeriesMB(r, "pod-b", now, 260, 280, 300)
+	addSeriesMB(r, podB, now, 260, 280, 300)
 
 	pick, ok := r.selectWorst(&storagev1alpha1.StorageCheckpointPolicy{},
-		[]corev1.Pod{mbPodLimit("pod-b", "500M"), mbPod("pod-a")}, time.Minute)
+		[]corev1.Pod{mbPodLimit(podB, "500M"), mbPod("pod-a")}, time.Minute)
 	if !ok || pick.pod.Name != "pod-a" {
 		t.Fatalf("selectWorst = %s/%t, want pod-a/true (equal TTE, more storage)", pick.pod.Name, ok)
 	}
@@ -208,10 +211,10 @@ func TestSelectWorstStickiness(t *testing.T) {
 	// 10 < 100/2, so the challenger takes over even mid-incident.
 	r := &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-a", now, 880, 890, 900)
-	addSeriesMB(r, "pod-b", now, 100, 400, 700)
+	addSeriesMB(r, podB, now, 100, 400, 700)
 	pick, ok := r.selectWorst(policy("Warning", "pod-a"),
-		[]corev1.Pod{mbPod("pod-a"), mbPod("pod-b")}, time.Minute)
-	if !ok || pick.pod.Name != "pod-b" {
+		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
+	if !ok || pick.pod.Name != podB {
 		t.Fatalf("critical challenger: selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 
@@ -219,9 +222,9 @@ func TestSelectWorstStickiness(t *testing.T) {
 	// 20 is not less than half of 30, so the incident Pod stays worst.
 	r = &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-a", now, 925, 940, 955) // 1.5MB/s, 45MB left, TTE 30s
-	addSeriesMB(r, "pod-b", now, 600, 700, 800) // 10MB/s, 200MB left, TTE 20s
+	addSeriesMB(r, podB, now, 600, 700, 800)    // 10MB/s, 200MB left, TTE 20s
 	pick, ok = r.selectWorst(policy("Critical", "pod-a"),
-		[]corev1.Pod{mbPod("pod-a"), mbPod("pod-b")}, time.Minute)
+		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
 	if !ok || pick.pod.Name != "pod-a" {
 		t.Fatalf("near challenger: selectWorst = %s/%t, want pod-a/true (stickiness)", pick.pod.Name, ok)
 	}
@@ -230,19 +233,19 @@ func TestSelectWorstStickiness(t *testing.T) {
 	// a different UID) gets no stickiness: plain TTE order applies.
 	r = &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-a", now, 880, 890, 900)
-	addSeriesMB(r, "pod-b", now, 100, 400, 700)
+	addSeriesMB(r, podB, now, 100, 400, 700)
 	p := policy("Warning", "pod-a")
 	p.Status.Paused = true
 	p.Status.PausedPodUID = "old-uid"
-	pick, ok = r.selectWorst(p, []corev1.Pod{mbPod("pod-a"), mbPod("pod-b")}, time.Minute)
-	if !ok || pick.pod.Name != "pod-b" {
+	pick, ok = r.selectWorst(p, []corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
+	if !ok || pick.pod.Name != podB {
 		t.Fatalf("replaced incident Pod: selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 
 	// No active incident: plain TTE order, pod-b wins.
 	pick, ok = r.selectWorst(policy("Normal", "pod-a"),
-		[]corev1.Pod{mbPod("pod-a"), mbPod("pod-b")}, time.Minute)
-	if !ok || pick.pod.Name != "pod-b" {
+		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
+	if !ok || pick.pod.Name != podB {
 		t.Fatalf("no incident: selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 }
