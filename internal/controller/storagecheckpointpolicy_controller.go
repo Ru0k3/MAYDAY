@@ -51,6 +51,12 @@ const (
 
 const (
 	defaultPollInterval = 10 * time.Second
+	// pauseRetryInterval is the requeue delay after a failed pause or
+	// resume call. Warning starts with about 47s of TTE on a 1GiB Pod
+	// and saving needs about 37s, so retrying after a whole poll
+	// interval (11s) would eat the decision margin; 2s retries fast
+	// without hammering a struggling app in a tight loop.
+	pauseRetryInterval = 2 * time.Second
 	// historyRetention is how long a Pod's series survives without a sample.
 	historyRetention = 5 * time.Minute
 	// estimateInsufficient is the honest quality when no estimate can be made.
@@ -195,13 +201,19 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 	// Prune here, not in sample: sample returns early when Usage is nil,
 	// and dead Pod series must not leak even on that path.
 	r.samples.prune(time.Now().Add(-historyRetention))
-	r.publishWorst(ctx, policy, pods.Items, interval)
+	pauseRetry := r.publishWorst(ctx, policy, pods.Items, interval)
 
 	// A dead node gets hammered at full poll rate otherwise; back off to
 	// three intervals so the warning events and the API load stay bounded.
+	// A failed pause/resume overrides the backoff: the app call is known
+	// to be needed now, and every poll interval of delay comes straight
+	// out of the decision margin.
 	requeue := interval
 	if measurementFailed {
 		requeue = 3 * interval
+	}
+	if pauseRetry && pauseRetryInterval < requeue {
+		requeue = pauseRetryInterval
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -268,7 +280,9 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 // call, which cannot loop. Without it, a pause that succeeds on a
 // no-sample tick is discarded and re-issued on the next poll, and a
 // duplicate resume restarts the app's ramp.
-func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) {
+// publishWorst reports whether a pause/resume call failed and should be
+// retried after pauseRetryInterval instead of the poll interval.
+func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) bool {
 	log := logf.FromContext(ctx)
 	now := time.Now()
 
@@ -279,9 +293,10 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	// No Pod selected: the incident ends with the Pod. Clearing the status
 	// is itself the write; once cleared, the next reconcile finds nothing
 	// to clear and stops.
+	retrySoon := false
 	if !found {
 		if !clearStaleStatus(status) {
-			return
+			return false
 		}
 	} else {
 		window := r.samples.window(worst.UID)
@@ -370,15 +385,15 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			}
 		}
 		// Pause/resume runs every tick, not just on transitions: a failed
-		// call retries on the next poll until the app confirms. Its
-		// confirmation opens the write gate (see the doc comment above);
-		// checkpoint/cleanup progress does not.
+		// call retries after pauseRetryInterval until the app confirms.
+		// Its confirmation opens the write gate (see the doc comment
+		// above); checkpoint/cleanup progress does not.
 		pauseChanged := false
-		r.act(ctx, policy, status, worst, nextLevel, &pauseChanged)
+		retrySoon = r.act(ctx, policy, status, worst, nextLevel, &pauseChanged)
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &actionChanged)
 
 		if !newSample && !podChanged && !levelChanged && !pauseChanged {
-			return
+			return retrySoon
 		}
 	}
 
@@ -386,10 +401,11 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	if err := r.Status().Update(ctx, policy); err != nil {
 		log.Error(err, "Could not update Policy status")
 		r.event(policy, corev1.EventTypeWarning, "StatusUpdateFailed", err.Error())
-		return
+		return retrySoon
 	}
 	log.Info("Updated Policy status", "pod", status.ObservedPod, "usedBytes", status.ObservedUsageBytes,
 		"velocityBytesPerSec", status.VelocityBytesPerSec, "tteSeconds", status.TimeToEvictionSeconds)
+	return retrySoon
 }
 
 // clearStaleStatus resets a Policy's status when no Pod is selected, so a
@@ -719,8 +735,9 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 // act runs on every reconcile, not just on phase transitions. status.Paused
 // and status.PausedPodUID are the durable record of the last confirmed
 // pause, scoped to the Pod that confirmed it, so a failed call is retried
-// on the next tick — the normal poll interval is the backoff — instead of
-// being forgotten until the next transition.
+// instead of being forgotten until the next transition. act reports
+// whether the call failed, so Reconcile can retry after
+// pauseRetryInterval rather than a whole poll interval.
 //
 // shortcut: only the worst Pod is acted on, and only it is resumed. The
 // worst Pod is picked TTE-first (see rankBefore) with stickiness during an
@@ -728,9 +745,9 @@ func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, ch
 // finishes; if a Critical challenger with a much smaller TTE does take
 // over, the paused Pod keeps its pause until it is the worst Pod again.
 // Per-Pod action tracking needs per-Pod status, which v0.1 does not have.
-func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
+func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) bool {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
-		return
+		return false
 	}
 	ep := appclient.Endpoint{
 		PodIP:    pod.Status.PodIP,
@@ -742,7 +759,7 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 	wantPaused := level == predict.LevelWarning || level == predict.LevelCritical ||
 		(confirmed && level == predict.LevelNotice)
 	if wantPaused == confirmed {
-		return
+		return false
 	}
 
 	incidentID := fmt.Sprintf("%s/%s/%d", policy.UID, level, time.Now().UnixNano())
@@ -750,25 +767,26 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 		if err := r.App.Pause(ctx, ep, incidentID); err != nil {
 			r.event(policy, corev1.EventTypeWarning, "PauseFailed",
 				fmt.Sprintf("could not pause %s: %v", pod.Name, err))
-			return
+			return true
 		}
 		status.Paused = true
 		status.PausedPodUID = string(pod.UID)
 		*changed = true
 		r.event(policy, corev1.EventTypeNormal, "Paused",
 			fmt.Sprintf("paused %s for incident %s", pod.Name, incidentID))
-		return
+		return false
 	}
 	if err := r.App.Resume(ctx, ep, incidentID); err != nil {
 		r.event(policy, corev1.EventTypeWarning, "ResumeFailed",
 			fmt.Sprintf("could not resume %s: %v", pod.Name, err))
-		return
+		return true
 	}
 	status.Paused = false
 	status.PausedPodUID = ""
 	*changed = true
 	r.event(policy, corev1.EventTypeNormal, "Resumed",
 		fmt.Sprintf("resumed %s for incident %s", pod.Name, incidentID))
+	return false
 }
 
 // beginNewGeneration rotates the checkpoint generation when a new crisis

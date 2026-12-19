@@ -168,3 +168,26 @@ func TestTimeout(t *testing.T) {
 		t.Fatal("expected a timeout error")
 	}
 }
+
+// A hanging pause must fail at the pause/resume bound, not the shared
+// client timeout, so the controller's short retry stays in the margin.
+func TestPauseTimeoutBound(t *testing.T) {
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-done:
+		}
+	}))
+	defer srv.Close()
+	defer close(done)
+
+	start := time.Now()
+	err := New(30*time.Second).Pause(context.Background(), serverEndpoint(t, srv.URL), "inc")
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("pause took %s, want about %s", elapsed, pauseResumeTimeout)
+	}
+}

@@ -95,14 +95,25 @@ type CheckpointStatus struct {
 	Error        string       `json:"error,omitempty"`
 }
 
+// pauseResumeTimeout bounds one pause or resume call. A healthy pause is a
+// flag flip measured under 1ms live, so 2s is generous for a slow but
+// healthy app, while a hanging app fails fast enough for the controller's
+// short retry to stay inside the decision margin. Checkpoint and cleanup
+// keep their own longer bounds.
+const pauseResumeTimeout = 2 * time.Second
+
 // Pause flips the app's draining flag. The call is idempotent; incidentID lets
 // the app deduplicate a retried request.
 func (c *Client) Pause(ctx context.Context, ep Endpoint, incidentID string) error {
+	ctx, cancel := context.WithTimeout(ctx, pauseResumeTimeout)
+	defer cancel()
 	return c.post(ctx, ep, "pause", incidentID)
 }
 
 // Resume clears the draining flag and lets the app start its own ramp.
 func (c *Client) Resume(ctx context.Context, ep Endpoint, incidentID string) error {
+	ctx, cancel := context.WithTimeout(ctx, pauseResumeTimeout)
+	defer cancel()
 	return c.post(ctx, ep, "resume", incidentID)
 }
 
