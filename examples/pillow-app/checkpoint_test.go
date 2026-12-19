@@ -114,7 +114,7 @@ func TestCheckpointFailsWhenNotDraining(t *testing.T) {
 	}
 
 	eventually(t, "the checkpoint to fail", func() bool {
-		return a.checkpointStatus(1).State == "failed"
+		return a.checkpointStatus(1).State == stateFailed
 	})
 	if got := a.checkpointStatus(1).Error; !strings.Contains(got, "not draining") {
 		t.Fatalf("error = %q, want a draining error", got)
@@ -139,5 +139,34 @@ func TestCheckpointReplaysKnownGeneration(t *testing.T) {
 	}
 	if got != known {
 		t.Fatalf("replayed status = %+v, want %+v", got, known)
+	}
+}
+
+func TestCheckpointRerunsFailedGeneration(t *testing.T) {
+	a := checkpointApp(t)
+	a.checkpoints[5] = appclient.CheckpointStatus{
+		State: stateFailed, Generation: 5, WorkloadID: testPodUID, Error: "s3 blip",
+	}
+
+	body, _ := json.Marshal(appclient.CheckpointRequest{IncidentID: "i", Generation: 5})
+	rec := httptest.NewRecorder()
+	a.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mayday/checkpoint", bytes.NewReader(body)))
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+	var got appclient.CheckpointStatus
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "pending" {
+		t.Fatalf("state = %q, want pending: a failed generation must re-run, not replay", got.State)
+	}
+	// Not draining, so the re-run fails again, with the new error, not the old.
+	eventually(t, "the re-run to fail", func() bool {
+		return a.checkpointStatus(5).State == stateFailed
+	})
+	if got := a.checkpointStatus(5).Error; !strings.Contains(got, "not draining") {
+		t.Fatalf("error = %q, want a draining error from the re-run", got)
 	}
 }
