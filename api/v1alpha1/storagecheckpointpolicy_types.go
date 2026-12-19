@@ -91,7 +91,7 @@ type StorageCheckpointPolicyStatus struct {
 	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
 
 	// ObservedPod is the selected Pod this status describes: the worst Pod
-	// (highest share of its limit, bytes when no limit is set). Per-Pod detail
+	// (smallest time-to-threshold first, then most storage). Per-Pod detail
 	// stays in events and logs.
 	// +optional
 	ObservedPod string `json:"observedPod,omitempty"`
