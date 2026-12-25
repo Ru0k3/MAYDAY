@@ -27,11 +27,11 @@ import (
 )
 
 const (
-	testBasePath   = "/mayday"
-	testPodUID     = "pod-uid"
-	testImageName  = "a.jpg"
-	testImageNameB = "b.jpg"
-	testLeaseID    = "lease-1"
+	testBasePath     = "/mayday"
+	testPodUID       = "pod-uid"
+	testImageName    = "a.jpg"
+	testImageNameB   = "b.jpg"
+	testLeaseID      = "lease-1"
 	testFileContent  = "aaaa"
 	testFileContentB = "bbbb"
 )
