@@ -21,46 +21,48 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+// JSON tags are required. Give each new field a JSON tag for serialization.
 
-// StorageCheckpointPolicySpec defines the desired state of StorageCheckpointPolicy
+// StorageCheckpointPolicySpec defines the desired state of StorageCheckpointPolicy.
 type StorageCheckpointPolicySpec struct {
-	// Label selector for the Pods this Policy protects. Required.
+	// Selector is the label selector for the Pods this Policy protects.
+	// This field is required.
 	Selector metav1.LabelSelector `json:"selector"`
 
-	// PollInterval is the kubelet Summary API poll interval. Default "10s";
-	// use "11s" to drift against kubelet's 10s housekeeping. Selected Pods only.
+	// PollInterval sets the kubelet Summary API poll interval.
+	// The default value is "10s". Use "11s" to drift against the kubelet
+	// 10s housekeeping cycle. This interval applies to selected Pods only.
 	// +optional
 	// +kubebuilder:default="10s"
 	PollInterval string `json:"pollInterval,omitempty"`
 
-	// Storage is the S3-compatible checkpoint target.
+	// Storage sets the S3-compatible checkpoint target.
 	Storage StorageRef `json:"storage"`
 
-	// AppEndpoint is the application contract base port/path inside the Pod.
+	// AppEndpoint sets the port and base path for the application contract
+	// in the Pod.
 	AppEndpoint AppEndpoint `json:"appEndpoint"`
 
-	// PolicyThresholdBytes is an optional hard ceiling below the Pod limit, in
-	// bytes. A trigger aid only - TTE drives action.
+	// PolicyThresholdBytes sets an optional hard ceiling below the Pod limit.
+	// The value is in bytes. Use it only as a trigger aid. TTE drives the action.
 	// +optional
 	PolicyThresholdBytes *int64 `json:"policyThresholdBytes,omitempty"`
 
-	// CleanupRoots are the roots the app may offer cleanup candidates from.
-	// The controller never widens this list.
+	// CleanupRoots lists the roots from which the app can offer cleanup
+	// candidates. The controller never widens this list.
 	// +optional
 	CleanupRoots []string `json:"cleanupRoots,omitempty"`
 }
 
-// StorageRef points at the S3-compatible checkpoint backend and the Secret
-// holding its credentials.
+// StorageRef identifies the S3-compatible checkpoint backend.
+// It also identifies the Secret with the backend credentials.
 type StorageRef struct {
 	Bucket            string `json:"bucket"`
 	Endpoint          string `json:"endpoint"`
 	CredentialsSecret string `json:"credentialsSecret"`
 }
 
-// AppEndpoint is the application's MAYDAY contract listener.
+// AppEndpoint identifies the application MAYDAY contract listener.
 type AppEndpoint struct {
 	Port     int32  `json:"port"`
 	BasePath string `json:"basePath,omitempty"`
@@ -68,85 +70,90 @@ type AppEndpoint struct {
 
 // StorageCheckpointPolicyStatus defines the observed state of StorageCheckpointPolicy.
 type StorageCheckpointPolicyStatus struct {
-	// Phase is the current workflow state: Normal|Notice|Warning|Critical|Recovery.
+	// Phase shows the current workflow state: Normal|Notice|Warning|Critical|Recovery.
 	// +optional
 	// +kubebuilder:validation:Enum=Normal;Notice;Warning;Critical;Recovery
 	Phase string `json:"phase,omitempty"`
 
-	// Paused is true once the app confirmed a pause, false once it confirmed
-	// a resume. It is the durable record of the last confirmed pause state:
-	// a failed pause leaves it false, so the next reconcile retries instead
-	// of assuming the app is paused.
+	// Paused is true after the app confirms a pause. Paused is false after
+	// the app confirms a resume. This field durably records the last
+	// confirmed pause state. A failed pause leaves Paused false. The next
+	// reconcile then retries the pause. The controller does not assume that
+	// the app is paused.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
-	// PausedPodUID is the Pod the pause confirmation belongs to. A pause is
-	// confirmed per Pod: a replacement Pod with the same name is not treated
-	// as paused.
+	// PausedPodUID identifies the Pod for the pause confirmation.
+	// The controller confirms a pause for each Pod. A replacement Pod with
+	// the same name does not count as paused.
 	// +optional
 	PausedPodUID string `json:"pausedPodUID,omitempty"`
 
-	// RecoveryStartedAt is when Recovery began after verified reclamation.
+	// RecoveryStartedAt records the start time of Recovery after verified
+	// reclamation.
 	// +optional
 	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
 
-	// ObservedPod is the selected Pod this status describes: the worst Pod
-	// (smallest time-to-threshold first, then most storage). Per-Pod detail
-	// stays in events and logs.
+	// ObservedPod identifies the selected Pod for this status.
+	// The controller selects the worst Pod. It ranks the smallest
+	// time-to-threshold first. It then ranks the most storage. Events and
+	// logs hold the per-Pod detail.
 	// +optional
 	ObservedPod string `json:"observedPod,omitempty"`
 
-	// ObservedUsageBytes is the last measured ephemeral-storage usage of
-	// ObservedPod.
+	// ObservedUsageBytes records the last measured ephemeral-storage usage
+	// of ObservedPod.
 	// +optional
 	ObservedUsageBytes int64 `json:"observedUsageBytes,omitempty"`
 
-	// VelocityBytesPerSec is the measured growth velocity.
+	// VelocityBytesPerSec records the measured growth velocity.
 	// +optional
 	VelocityBytesPerSec float64 `json:"velocityBytesPerSec,omitempty"`
 
-	// TimeToEvictionSeconds is nil when unknown; never carry a fake number.
+	// TimeToEvictionSeconds is nil when the value is unknown.
+	// Never store a fake number in this field.
 	// +optional
 	TimeToEvictionSeconds *float64 `json:"tteSeconds,omitempty"`
 
-	// EstimateQuality classifies the estimate: ok|insufficient|stale.
+	// EstimateQuality shows the estimate quality: ok|insufficient|stale.
 	// +optional
 	// +kubebuilder:validation:Enum=ok;insufficient;stale
 	EstimateQuality string `json:"estimateQuality,omitempty"`
 
-	// SampleCount is the number of samples in the estimate's window.
+	// SampleCount records the number of samples in the estimate window.
 	// +optional
 	SampleCount int `json:"sampleCount,omitempty"`
 
-	// MeasurementTime is the kubelet timestamp of the newest sample; its age is
-	// now minus this value.
+	// MeasurementTime records the kubelet timestamp of the newest sample.
+	// Subtract this value from now to get the sample age.
 	// +optional
 	MeasurementTime *metav1.Time `json:"measurementTime,omitempty"`
 
-	// WindowSeconds is the time from the oldest to the newest sample used by
-	// the estimate.
+	// WindowSeconds records the time between the oldest and newest samples.
+	// The estimate uses these samples.
 	// +optional
 	WindowSeconds float64 `json:"windowSeconds,omitempty"`
 
-	// LastCheckpointGeneration is the last verified checkpoint generation.
+	// LastCheckpointGeneration records the last verified checkpoint generation.
 	// +optional
 	LastCheckpointGeneration int64 `json:"lastCheckpointGeneration,omitempty"`
 
-	// CheckpointGeneration is the generation currently being created or
-	// verified. It is 0 until the first Critical phase.
+	// CheckpointGeneration records the generation under creation or
+	// verification. The value is 0 until the first Critical phase.
 	// +optional
 	CheckpointGeneration int64 `json:"checkpointGeneration,omitempty"`
 
-	// CheckpointState is the app's checkpoint state, or verified/failed.
+	// CheckpointState records the app checkpoint state, or verified/failed.
 	// +optional
 	CheckpointState string `json:"checkpointState,omitempty"`
 
-	// CheckpointLevel is the highest verification level proven: none,
-	// transport, metadata, checksum, readback or restore (Section 9.2).
+	// CheckpointLevel records the highest proven verification level.
+	// The levels are none, transport, metadata, checksum, readback, and
+	// restore. See Section 9.2.
 	// +optional
 	CheckpointLevel string `json:"checkpointLevel,omitempty"`
 
-	// CheckpointSizeBytes is the size the app reported for the checkpoint.
+	// CheckpointSizeBytes records the checkpoint size that the app reported.
 	// +optional
 	CheckpointSizeBytes int64 `json:"checkpointSizeBytes,omitempty"`
 
@@ -154,15 +161,16 @@ type StorageCheckpointPolicyStatus struct {
 	// +optional
 	CheckpointAttempts int `json:"checkpointAttempts,omitempty"`
 
-	// CheckpointError is the last failure reason, empty after success.
+	// CheckpointError records the last failure reason.
+	// The value is empty after success.
 	// +optional
 	CheckpointError string `json:"checkpointError,omitempty"`
 
-	// LastCleanupGeneration is the generation whose cleanup finished.
+	// LastCleanupGeneration records the last generation that finished cleanup.
 	// +optional
 	LastCleanupGeneration int64 `json:"lastCleanupGeneration,omitempty"`
 
-	// CleanupState is pending|done|failed for the current generation.
+	// CleanupState records pending|done|failed for the current generation.
 	// +optional
 	CleanupState string `json:"cleanupState,omitempty"`
 
@@ -170,40 +178,44 @@ type StorageCheckpointPolicyStatus struct {
 	// +optional
 	CleanupAttempts int `json:"cleanupAttempts,omitempty"`
 
-	// CleanupError is the last cleanup failure, empty after success.
+	// CleanupError records the last cleanup failure.
+	// The value is empty after success.
 	// +optional
 	CleanupError string `json:"cleanupError,omitempty"`
 
-	// CleanupUsageBeforeBytes is the measured usage just before cleanup, so
-	// reclaimed bytes can be verified from the same accounting source.
+	// CleanupUsageBeforeBytes records the measured usage immediately before
+	// cleanup. Use the same accounting source to verify reclaimed bytes.
 	// +optional
 	CleanupUsageBeforeBytes int64 `json:"cleanupUsageBeforeBytes,omitempty"`
 
-	// CleanupMeasured is true once reclaimed bytes came from the Summary API,
-	// not from the app's filesystem estimate.
+	// CleanupMeasured is true when the Summary API supplies the reclaimed
+	// bytes. An app filesystem estimate does not make it true.
 	// +optional
 	CleanupMeasured bool `json:"cleanupMeasured,omitempty"`
 
-	// LastCleanupReport is the last reclamation report.
+	// LastCleanupReport records the last reclamation report.
 	// +optional
 	LastCleanupReport *CleanupReport `json:"lastCleanupReport,omitempty"`
 
-	// conditions represent the current state of the StorageCheckpointPolicy resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
+	// Conditions show the current state of the StorageCheckpointPolicy resource.
+	// Each condition has a unique type. Each condition shows the status of
+	// one resource aspect.
 	//
 	// Standard condition types include:
 	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
+	// - "Progressing": the resource is in creation or update
+	// - "Degraded": the resource failed to reach its desired state.
+	//   The resource can also fail to maintain its desired state.
 	//
-	// The status of each condition is one of True, False, or Unknown.
+	// Each condition status is True, False, or Unknown.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// CleanupReport carries the four reclamation numbers separately (Section 10.6).
+// CleanupReport holds the four reclamation numbers separately.
+// See Section 10.6.
 type CleanupReport struct {
 	CandidateBytes int64 `json:"candidateBytes,omitempty"`
 	UnlinkedBytes  int64 `json:"unlinkedBytes,omitempty"`
@@ -214,26 +226,26 @@ type CleanupReport struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 
-// StorageCheckpointPolicy is the Schema for the storagecheckpointpolicies API
+// StorageCheckpointPolicy is the schema for the storagecheckpointpolicies API.
 type StorageCheckpointPolicy struct {
 	metav1.TypeMeta `json:",inline"`
 
-	// metadata is a standard object metadata
+	// metadata holds the standard object metadata.
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of StorageCheckpointPolicy
+	// spec defines the desired state of StorageCheckpointPolicy.
 	// +required
 	Spec StorageCheckpointPolicySpec `json:"spec"`
 
-	// status defines the observed state of StorageCheckpointPolicy
+	// status defines the observed state of StorageCheckpointPolicy.
 	// +optional
 	Status StorageCheckpointPolicyStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// StorageCheckpointPolicyList contains a list of StorageCheckpointPolicy
+// StorageCheckpointPolicyList contains a list of StorageCheckpointPolicy items.
 type StorageCheckpointPolicyList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`

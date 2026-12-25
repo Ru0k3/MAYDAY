@@ -1,6 +1,7 @@
-# This patch adds the args, volumes, and ports to allow the manager to use the metrics-server certs.
+# This patch lets the manager use the metrics-server certificates.
+# It adds the arguments, volumes, and ports.
 
-# Add the volumeMount for the metrics-server certs
+# Add the volumeMount for the metrics-server certificates.
 - op: add
   path: /spec/template/spec/containers/0/volumeMounts/-
   value:
@@ -8,12 +9,12 @@
     name: metrics-certs
     readOnly: true
 
-# Add the --metrics-cert-path argument for the metrics server
+# Add the --metrics-cert-path argument for the metrics server.
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
 
-# Add the metrics-server certs volume configuration
+# Add the metrics-server certificate volume.
 - op: add
   path: /spec/template/spec/volumes/-
   value:

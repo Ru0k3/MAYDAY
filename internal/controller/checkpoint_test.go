@@ -106,7 +106,7 @@ func TestManageCheckpointVerifies(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", app.calls)
 	}
 
-	// A verified generation is not requested again.
+	// The controller must not request a verified generation again.
 	app.calls = 0
 	changed = false
 	r.manageCheckpoint(context.Background(), policy, status, pod, predict.LevelCritical, &changed)

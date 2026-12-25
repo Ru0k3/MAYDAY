@@ -193,7 +193,9 @@ func TestActFailureEmitsEvent(t *testing.T) {
 	}
 }
 
-// flakyApp fails its first pause, then succeeds: the retry path.
+// flakyApp fails the first pause request.
+// It then succeeds.
+// Use it to test pause retry.
 type flakyApp struct {
 	fakeApp
 	pauseAttempts int
@@ -224,14 +226,17 @@ func TestActRetriesFailedPause(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{App: app, Recorder: events}
 	status := &storagev1alpha1.StorageCheckpointPolicyStatus{}
 
-	// First tick: the pause fails, nothing is confirmed, PauseFailed fires.
+	// First tick: the pause fails.
+	// The controller confirms nothing.
+	// It records PauseFailed.
 	changed := false
 	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
 	if status.Paused || status.PausedPodUID != "" || changed {
 		t.Fatalf("failed pause must not confirm: %+v changed=%v", status, changed)
 	}
 
-	// Second tick, same level: the retry succeeds and confirms the pause.
+	// Second tick, same level: the retry succeeds.
+	// The controller confirms the pause.
 	changed = false
 	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
 	if !status.Paused || status.PausedPodUID != testPodUID || !changed {
@@ -246,7 +251,8 @@ func TestActRetriesFailedPause(t *testing.T) {
 		t.Fatalf("events = %v, want PauseFailed then Paused", events.messages)
 	}
 
-	// Third tick: confirmed, so no further call.
+	// Third tick: the controller has confirmed the pause.
+	// It makes no more calls.
 	r.act(context.Background(), policy, status, pod, predict.LevelWarning, &changed)
 	if len(app.calls) != 2 {
 		t.Fatalf("pause calls = %d after confirmation, want 2", len(app.calls))

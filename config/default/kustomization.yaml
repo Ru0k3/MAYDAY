@@ -1,14 +1,13 @@
-# Adds namespace to all resources.
+# Add this namespace to all resources.
 namespace: mayday-system
 
-# Value of this field is prepended to the
-# names of all resources, e.g. a deployment named
-# "wordpress" becomes "alices-wordpress".
-# Note that it should also match with the prefix (text before '-') of the namespace
-# field above.
+# Kustomize puts this value before the name of each resource.
+# For example, a deployment named "wordpress" becomes "alices-wordpress".
+# Make this value match the namespace prefix above.
+# The prefix is the text before '-' in the namespace field.
 namePrefix: mayday-
 
-# Labels to add to all resources and selectors.
+# Add these labels to all resources and selectors.
 #labels:
 #- includeSelectors: true
 #  pairs:
@@ -18,45 +17,46 @@ resources:
 - ../crd
 - ../rbac
 - ../manager
-# [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
-# crd/kustomization.yaml
+# [WEBHOOK] To enable the webhook, uncomment all [WEBHOOK] sections.
+# Include the section in crd/kustomization.yaml.
 #- ../webhook
-# [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER'. 'WEBHOOK' components are required.
+# [CERTMANAGER] To enable cert-manager, uncomment all 'CERTMANAGER' sections.
+# You must also enable the 'WEBHOOK' components.
 #- ../certmanager
-# [PROMETHEUS] To enable prometheus monitor, uncomment all sections with 'PROMETHEUS'.
+# [PROMETHEUS] To enable the Prometheus monitor, uncomment all 'PROMETHEUS' sections.
 #- ../prometheus
-# [METRICS] Expose the controller manager metrics service.
+# [METRICS] Expose the controller-manager metrics service.
 - metrics_service.yaml
-# [NETWORK POLICY] Control ingress to metrics and webhook ports.
-# Allow metrics traffic from pods in namespaces labeled 'metrics: enabled'.
+# [NETWORK POLICY] Control ingress to the metrics and webhook ports.
+# Allow metrics traffic from pods in namespaces with the label 'metrics: enabled'.
 # Allow webhook traffic from all sources.
 #- ../network-policy
 
-# Uncomment the patches line if you enable Metrics
 patches:
-# [METRICS] The following patch will enable the metrics endpoint using HTTPS and the port :8443.
-# More info: https://book.kubebuilder.io/reference/metrics
+# [METRICS] This patch enables the metrics endpoint over HTTPS on port :8443.
+# Read more at https://book.kubebuilder.io/reference/metrics
 - path: manager_metrics_patch.yaml
   target:
     kind: Deployment
 
-# Uncomment the patches line if you enable Metrics and CertManager
-# [METRICS-WITH-CERTS] To enable metrics protected with certManager, uncomment the following line.
-# This patch will protect the metrics with certManager self-signed certs.
+# [METRICS-WITH-CERTS] Enable Metrics and CertManager first.
+# Then uncomment the patch below to protect metrics with certManager.
+# This patch protects the metrics with certManager self-signed certificates.
 #- path: cert_metrics_manager_patch.yaml
 #  target:
 #    kind: Deployment
 
-# [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
-# crd/kustomization.yaml
+# [WEBHOOK] To enable the webhook, uncomment all [WEBHOOK] sections.
+# Include the section in crd/kustomization.yaml.
 #- path: manager_webhook_patch.yaml
 #  target:
 #    kind: Deployment
 
-# [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER' prefix.
-# Uncomment the following replacements to add the cert-manager CA injection annotations
+# [CERTMANAGER] To enable cert-manager, uncomment all sections with the 'CERTMANAGER' prefix.
+# Uncomment the replacements below.
+# They add the cert-manager CA injection annotations.
 #replacements:
-# - source: # Uncomment the following block to enable certificates for metrics
+# - source: # Uncomment this block to enable certificates for metrics.
 #     kind: Service
 #     version: v1
 #     name: controller-manager-metrics-service
@@ -74,7 +74,7 @@ patches:
 #         delimiter: '.'
 #         index: 0
 #         create: true
-#     - select: # Uncomment the following to set the Service name for TLS config in Prometheus ServiceMonitor
+#     - select: # Uncomment this block to set the Service name in the Prometheus ServiceMonitor TLS config.
 #         kind: ServiceMonitor
 #         group: monitoring.coreos.com
 #         version: v1
@@ -104,7 +104,7 @@ patches:
 #         delimiter: '.'
 #         index: 1
 #         create: true
-#     - select: # Uncomment the following to set the Service namespace for TLS in Prometheus ServiceMonitor
+#     - select: # Uncomment this block to set the Service namespace in the Prometheus ServiceMonitor TLS config.
 #         kind: ServiceMonitor
 #         group: monitoring.coreos.com
 #         version: v1
@@ -116,11 +116,11 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have any webhook
+# - source: # Uncomment this block if you have a webhook.
 #     kind: Service
 #     version: v1
 #     name: webhook-service
-#     fieldPath: .metadata.name # Name of the service
+#     fieldPath: .metadata.name # Name of the service.
 #   targets:
 #     - select:
 #         kind: Certificate
@@ -138,7 +138,7 @@ patches:
 #     kind: Service
 #     version: v1
 #     name: webhook-service
-#     fieldPath: .metadata.namespace # Namespace of the service
+#     fieldPath: .metadata.namespace # Namespace of the service.
 #   targets:
 #     - select:
 #         kind: Certificate
@@ -153,12 +153,12 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have a ValidatingWebhook (--programmatic-validation)
+# - source: # Uncomment this block if you have a ValidatingWebhook (--programmatic-validation).
 #     kind: Certificate
 #     group: cert-manager.io
 #     version: v1
-#     name: serving-cert # This name should match the one in certificate.yaml
-#     fieldPath: .metadata.namespace # Namespace of the certificate CR
+#     name: serving-cert # Match this name to the name in certificate.yaml.
+#     fieldPath: .metadata.namespace # Namespace of the certificate CR.
 #   targets:
 #     - select:
 #         kind: ValidatingWebhookConfiguration
@@ -184,12 +184,12 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have a DefaultingWebhook (--defaulting )
+# - source: # Uncomment this block if you have a DefaultingWebhook (--defaulting).
 #     kind: Certificate
 #     group: cert-manager.io
 #     version: v1
 #     name: serving-cert
-#     fieldPath: .metadata.namespace # Namespace of the certificate CR
+#     fieldPath: .metadata.namespace # Namespace of the certificate CR.
 #   targets:
 #     - select:
 #         kind: MutatingWebhookConfiguration
@@ -215,13 +215,13 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have a ConversionWebhook (--conversion)
+# - source: # Uncomment this block if you have a ConversionWebhook (--conversion).
 #     kind: Certificate
 #     group: cert-manager.io
 #     version: v1
 #     name: serving-cert
-#     fieldPath: .metadata.namespace # Namespace of the certificate CR
-#   targets: # Do not remove or uncomment the following scaffold marker; required to generate code for target CRD.
+#     fieldPath: .metadata.namespace # Namespace of the certificate CR.
+#   targets: # Do not remove or uncomment the scaffold marker below; code generation for the target CRD needs it.
 # +kubebuilder:scaffold:crdkustomizecainjectionns
 # - source:
 #     kind: Certificate
@@ -229,5 +229,5 @@ patches:
 #     version: v1
 #     name: serving-cert
 #     fieldPath: .metadata.name
-#   targets: # Do not remove or uncomment the following scaffold marker; required to generate code for target CRD.
+#   targets: # Do not remove or uncomment the scaffold marker below; code generation for the target CRD needs it.
 # +kubebuilder:scaffold:crdkustomizecainjectionname

@@ -1,9 +1,9 @@
-# This rule is not used by the project mayday itself.
-# It is provided to allow the cluster admin to help manage permissions for users.
+# MAYDAY itself does not use this rule.
+# The cluster admin can use it to manage user permissions.
 #
-# Grants full permissions ('*') over storage.mayday.dev.
-# This role is intended for users authorized to modify roles and bindings within the cluster,
-# enabling them to delegate specific permissions to other users or groups as needed.
+# This role grants full permissions ('*') over storage.mayday.dev.
+# Give it to users who have permission to modify roles and bindings in the cluster.
+# Those users can delegate specific permissions to other users or groups as needed.
 
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

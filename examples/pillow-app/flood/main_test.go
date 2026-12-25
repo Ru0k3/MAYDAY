@@ -22,7 +22,7 @@ import (
 )
 
 func TestRetryBudgetCapsAndRefills(t *testing.T) {
-	b := newBudget(100) // 10 retries
+	b := newBudget(100) // The budget allows 10 retries.
 	for i := range 10 {
 		if !b.take(time.Second) {
 			t.Fatalf("retry %d refused inside a full budget", i)
@@ -32,7 +32,7 @@ func TestRetryBudgetCapsAndRefills(t *testing.T) {
 		t.Fatal("budget did not cap retries")
 	}
 
-	// Time passing refills it; moving the clock is the test's job.
+	// Time refills the budget. The test moves the clock.
 	b.last = time.Now().Add(-10 * time.Second)
 	if !b.take(time.Second) {
 		t.Fatal("budget did not refill over time")

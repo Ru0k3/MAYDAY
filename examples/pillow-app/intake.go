@@ -26,11 +26,13 @@ import (
 	"time"
 )
 
-// rampFractions is the Section 8.4 slow start: intake reopens at a tenth of
-// capacity, then half, then full, holding each step.
+// rampFractions gives the Section 8.4 slow start.
+// Intake reopens at one tenth of capacity.
+// It then goes to half and then to full.
+// It holds each step.
 var rampFractions = []float64{0.1, 0.5, 1}
 
-// rampLimit is how many jobs may be in flight at a ramp step.
+// rampLimit gives the maximum in-flight jobs at a ramp step.
 func rampLimit(max, step int) int {
 	if max < 1 {
 		return 1
@@ -45,14 +47,16 @@ func rampLimit(max, step int) int {
 	return limit
 }
 
-// admit reserves one in-flight slot, or refuses when the ramp's current limit
-// is reached. The caller must release it.
+// admit reserves one in-flight slot.
+// It refuses a job at the current ramp limit.
+// The caller must release the slot.
 func (a *app) admit() bool {
 	a.intakeMu.Lock()
 	defer a.intakeMu.Unlock()
 	limit := a.maxInflight
 	if limit < 1 {
-		// Tests construct the app directly; no configured cap means no cap.
+		// Tests make the app directly.
+		// No configured cap means no cap.
 		a.inflight++
 		return true
 	}
@@ -72,7 +76,8 @@ func (a *app) release() {
 	a.intakeMu.Unlock()
 }
 
-// startRamp reopens intake gradually after a resume. A pause cancels it.
+// startRamp reopens intake in steps after a resume.
+// A pause cancels the ramp.
 func (a *app) startRamp() {
 	if a.rampHold <= 0 || a.maxInflight < 1 {
 		return
@@ -106,7 +111,8 @@ func (a *app) advanceRamp(gen int) {
 	time.AfterFunc(a.rampHold, func() { a.advanceRamp(gen) })
 }
 
-// stopRamp cancels a ramp in progress; the next resume starts at the first step.
+// stopRamp cancels a ramp in progress.
+// The next resume starts at the first step.
 func (a *app) stopRamp() {
 	a.intakeMu.Lock()
 	a.rampGen++
@@ -114,8 +120,9 @@ func (a *app) stopRamp() {
 	a.intakeMu.Unlock()
 }
 
-// upload accepts one image job. A retried request with the same
-// Idempotency-Key returns the first outcome instead of writing again.
+// upload accepts one image job.
+// A retry with the same Idempotency-Key gets the first result.
+// It does not write the image again.
 func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	if key != "" {
@@ -138,8 +145,9 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer a.release()
 
-	// A request admitted just before the pause must not write after the
-	// checkpoint has taken the writer lock: the app is draining, so shed it.
+	// A request can enter just before the pause.
+	// It must not write after checkpoint takes the writer lock.
+	// The app drains now. Shed the request.
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	if a.draining.Load() {
@@ -157,14 +165,16 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		a.uploads[key] = http.StatusOK
 		a.uploadMu.Unlock()
 	}
-	// Processing cost, outside the writer lock so a checkpoint is not delayed.
+	// Apply processing cost outside the writer lock.
+	// A checkpoint then has no delay from this cost.
 	if a.jobTime > 0 {
 		time.Sleep(a.jobTime)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "written", "file": name})
 }
 
-// retryAfter tells the client how long to wait; the flood client honours it.
+// retryAfter tells the client how long to wait.
+// The flood client honours this wait.
 func retryAfter(w http.ResponseWriter, code int, seconds int) {
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 	writeJSON(w, code, map[string]any{"retryAfterSeconds": seconds})

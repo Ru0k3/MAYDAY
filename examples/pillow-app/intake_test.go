@@ -37,7 +37,7 @@ func TestRampLimit(t *testing.T) {
 	}
 }
 
-// currentLimit is the admission limit the next job would see.
+// currentLimit gives the admission limit for the next job.
 func (a *app) currentLimit() int {
 	a.intakeMu.Lock()
 	defer a.intakeMu.Unlock()

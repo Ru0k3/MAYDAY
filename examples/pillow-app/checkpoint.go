@@ -57,7 +57,8 @@ func s3ConfigFromEnv() s3Config {
 	}
 }
 
-// checkpoint is POST /mayday/checkpoint: begin, or report, a generation.
+// checkpoint handles POST /mayday/checkpoint.
+// It starts a generation or reports its status.
 func (a *app) checkpoint(w http.ResponseWriter, r *http.Request) {
 	var req appclient.CheckpointRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -72,9 +73,10 @@ func (a *app) checkpoint(w http.ResponseWriter, r *http.Request) {
 	a.checkMu.Lock()
 	status, started := a.checkpoints[req.Generation]
 	if started && status.State == stateFailed {
-		// A failed generation re-runs on a repeat request, so a transient
-		// failure is not final. The controller's attempt cap bounds total
-		// tries, so this cannot loop forever.
+		// Run a failed generation again on a repeat request.
+		// A short failure is then not final.
+		// The controller attempt cap limits total tries.
+		// Thus, this code cannot loop forever.
 		started = false
 	}
 	if !started {
@@ -104,8 +106,8 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 		log.Printf("checkpoint %d failed: %v", gen, err)
 	}
 
-	// Quiesce: no write is in flight, and the app is draining, before the
-	// checkpoint is taken.
+	// Quiesce first. Stop all writes in progress.
+	// Make sure that the app drains before you take the checkpoint.
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	if !a.draining.Load() {
@@ -152,7 +154,8 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 
 	a.updateCheckpoint(gen, func(s *appclient.CheckpointStatus) { s.State = "creating" })
 
-	// Stream the tar straight into the upload; no second copy on disk.
+	// Stream the tar directly into the upload.
+	// Do not make a second copy on disk.
 	pr, pw := io.Pipe()
 	hash := sha256.New()
 	go func() {
@@ -179,7 +182,8 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 		s.Verification.Uploaded = true
 	})
 
-	// 3. The stored object is this workload's and the size matches.
+	// Step 3: Check the stored object.
+	// Confirm its workload and its size.
 	info, err := client.StatObject(ctx, bucket, objectKey, minio.StatObjectOptions{})
 	if err != nil {
 		fail(fmt.Errorf("stat %s: %w", objectKey, err))
@@ -187,7 +191,8 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 	}
 	sizeMatches := info.Size == size
 
-	// 4 + 5. Read the object back, re-hash it, and walk it as a restore dry-run.
+	// Steps 4 and 5: Read the object back.
+	// Hash it again. Walk it in a restore dry-run.
 	readBack, restored := a.readBack(ctx, client, bucket, objectKey, checksum, entries)
 	appConfirmed := readBack && restored && a.draining.Load()
 
@@ -204,7 +209,7 @@ func (a *app) runCheckpoint(req appclient.CheckpointRequest) {
 		return
 	}
 
-	// The manifest is the single object the controller verifies.
+	// The controller verifies only the manifest object.
 	status := a.checkpointStatus(gen)
 	status.State = stateDone
 	body, err := json.Marshal(status)
@@ -231,8 +236,9 @@ func (a *app) setEntries(gen int64, entries []tarEntry) {
 	a.checkMu.Unlock()
 }
 
-// inode identifies the file the checkpoint captured, because a path alone can
-// be replaced between approval and deletion.
+// inode identifies the file in the checkpoint.
+// A path alone is not safe.
+// A user can replace the path after approval and before deletion.
 func inode(info fs.FileInfo) uint64 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return st.Ino
@@ -240,9 +246,9 @@ func inode(info fs.FileInfo) uint64 {
 	return 0
 }
 
-// readBack re-hashes the stored tar and walks its entries, comparing them with
-// the files the checkpoint was built from. It is a restore dry-run, not a real
-// restore.
+// readBack hashes the stored tar again.
+// It walks each entry and compares it with the source files.
+// This check is a restore dry-run. It is not a real restore.
 func (a *app) readBack(ctx context.Context, client *minio.Client, bucket, key, checksum string,
 	entries []tarEntry) (bool, bool) {
 	obj, err := client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
@@ -279,7 +285,7 @@ func (a *app) readBack(ctx context.Context, client *minio.Client, bucket, key, c
 	return sum == checksum, got == len(entries)
 }
 
-// tarEntry is one regular file in the checkpoint, by relative path.
+// tarEntry gives one regular checkpoint file by relative path.
 type tarEntry struct {
 	name    string
 	size    int64
@@ -287,8 +293,10 @@ type tarEntry struct {
 	inode   uint64
 }
 
-// listFiles returns the regular files under dir and the exact tar size, so the
-// upload streams with a known length instead of buffering.
+// listFiles returns the regular files under dir.
+// It also returns the exact tar size.
+// The upload can then stream with a known length.
+// It does not need a buffer.
 func listFiles(dir string) ([]tarEntry, int64, error) {
 	var entries []tarEntry
 	var total int64
@@ -304,8 +312,8 @@ func listFiles(dir string) ([]tarEntry, int64, error) {
 			return err
 		}
 		if !info.Mode().IsRegular() {
-			// shortcut: symlinks and special files are not checkpointed; add
-			// them when an app needs them.
+			// Shortcut: Do not checkpoint symlinks or special files.
+			// Add them only when an app needs them.
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)
@@ -321,9 +329,9 @@ func listFiles(dir string) ([]tarEntry, int64, error) {
 	return entries, total + 1024, err
 }
 
-// writeTar writes exactly the files listFiles saw, in the same order.
-// record, when set, receives how long each file was held open, so the
-// tombstone grace can be derived from measured reader durations.
+// writeTar writes the files from listFiles in the same order.
+// If you set record, it gets each file hold time.
+// Use these measured reader times to derive the tombstone grace.
 func writeTar(w io.Writer, dir string, entries []tarEntry, record func(time.Duration)) error {
 	tw := tar.NewWriter(w)
 	for _, e := range entries {
@@ -375,7 +383,7 @@ func (a *app) checkpointStatus(gen int64) appclient.CheckpointStatus {
 	return a.checkpoints[gen]
 }
 
-// newS3 builds a client for the Policy's endpoint.
+// newS3 makes a client for the Policy endpoint.
 func (a *app) newS3(endpoint string) (*minio.Client, error) {
 	host, secure := splitEndpoint(endpoint)
 	client, err := minio.New(host, &minio.Options{
@@ -396,8 +404,9 @@ func splitEndpoint(raw string) (host string, secure bool) {
 	return raw, false
 }
 
-// warm pre-connects at Notice/Warning so Critical does not spend its remaining
-// seconds on connection setup (Section 9).
+// warm connects early at Notice and Warning.
+// Critical then does not use its last seconds for connection setup.
+// See Section 9.
 func (a *app) warm() {
 	if a.s3.endpoint == "" || a.s3.bucket == "" {
 		return

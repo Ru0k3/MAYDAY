@@ -39,21 +39,24 @@ import (
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 )
 
-// stubUsage stands in for the kubelet in envtest, where no kubelet exists.
+// stubUsage replaces the kubelet in envtest.
+// envtest has no kubelet.
 type stubUsage map[types.UID]measure.PodUsage
 
 func (s stubUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
 	return s, nil
 }
 
-// failingUsage stands in for a dead kubelet: every read fails.
+// failingUsage replaces a dead kubelet.
+// Each read fails.
 type failingUsage struct{ err error }
 
 func (f failingUsage) PodUsage(context.Context, string) (map[types.UID]measure.PodUsage, error) {
 	return nil, f.err
 }
 
-// stubEvents records emitted events so tests can assert on them.
+// stubEvents records events.
+// Tests can then check those events.
 type stubEvents struct {
 	messages []string
 }
@@ -112,7 +115,8 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
-		// 900 of 1000 bytes is 90%; 5000 of 100000 is 5%.
+		// 900 of 1000 bytes is 90%.
+		// 5000 of 100000 bytes is 5%.
 		smaller = newPod("smaller", "1000")
 		larger = newPod("larger", "100000")
 		Expect(k8sClient.Create(ctx, smaller)).To(Succeed())
@@ -122,8 +126,10 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 	AfterEach(func() {
 		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, policy))).To(Succeed())
 		for _, pod := range []*corev1.Pod{smaller, larger} {
-			// Grace 0: envtest has no kubelet, so a terminating Pod would linger
-			// and collide with the next spec's create.
+			// Use grace 0 for deletion.
+			// envtest has no kubelet.
+			// A terminating Pod would linger without grace 0.
+			// It can then collide with the next spec create.
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(Succeed())
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pod.Name}, &corev1.Pod{})
@@ -177,28 +183,38 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
 	})
 
-	// The v1 dead-reckoning patch wrote status on every estimate change, and
-	// the projected TTE moves with the wall clock on every reconcile, so a
-	// status write triggered a watch event that reconciled again and wrote
-	// again (59 writes in one second on the laptop cluster). These specs pin
-	// the v2 gate: a write happens only on a new sample, a level change, or
-	// a worst-Pod change. Usage is nil here, so no sampling happens; the
-	// samples are seeded directly, and only the seeded Pod has any, so it is
-	// the worst Pod. The seeded pair gives a set, ticking TTE.
+	// The v1 dead-reckoning patch wrote status at each estimate change.
+	// The projected TTE moves with the wall clock at each reconcile.
+	// A status write triggered a watch event.
+	// That event caused another reconcile and another write.
+	// The laptop cluster made 59 writes in one second.
+	// These specs lock the v2 gate.
+	// Write status only after a new sample, a level change, or a worst-Pod change.
+	// Usage is nil in these specs.
+	// Thus, no sampling occurs.
+	// Seed the samples directly instead.
+	// Only the seeded Pod has samples.
+	// That Pod is thus the worst Pod.
+	// The seeded pair gives a ticking TTE with a known value.
 	It("does not rewrite status when the projected TTE ticks with no new sample", func() {
-		// The velocity must be high enough that the projection actually
-		// moves between two back-to-back reconciles: at 10 B/s the
-		// projection moves 0.05 bytes in 5ms, which truncates away in the
-		// int64 projected value and the TTE looks frozen. At 10 MiB/s a
-		// few ms move it by tens of kilobytes, so v1 writes and v2 must
-		// not. That needs a Pod with a 1Gi limit, not the 100000-byte
-		// `larger` Pod from BeforeEach.
+		// Use a high velocity for this spec.
+		// The projection must move between two back-to-back reconciles.
+		// At 10 B/s, the projection moves 0.05 bytes in 5ms.
+		// The int64 projected value truncates that move away.
+		// The TTE then looks frozen.
+		// At 10 MiB/s, a few ms move the projection by tens of kilobytes.
+		// v1 then writes status.
+		// v2 must not write status.
+		// This spec needs a Pod with a 1Gi limit.
+		// The 100000-byte `larger` Pod from BeforeEach is not enough.
 		//
-		// The seed times are truncated to seconds, as the real sensor
-		// is: the kubelet timestamp is a metav1.Time, second precision,
-		// so a status round trip preserves it exactly. Nanosecond seed
-		// times would make the refetched MeasurementTime differ from the
-		// sample on every reconcile and fake a new sample.
+		// Truncate seed times to seconds.
+		// The real sensor also uses second precision.
+		// The kubelet timestamp is a metav1.Time.
+		// A status round trip thus preserves that timestamp exactly.
+		// Nanosecond seed times break that match.
+		// The refetched MeasurementTime then differs from the sample.
+		// That difference fakes a new sample at each reconcile.
 		big := newPod("big", "1Gi")
 		Expect(k8sClient.Create(ctx, big)).To(Succeed())
 		DeferCleanup(func() {
@@ -235,15 +251,18 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		second := &storagev1alpha1.StorageCheckpointPolicy{}
 		Expect(k8sClient.Get(ctx, key, second)).To(Succeed())
 		Expect(second.ResourceVersion).To(Equal(first.ResourceVersion))
-		// The published TTE is a snapshot from the last sample, not a live
-		// clock: it must not have ticked between the two reconciles.
+		// The published TTE is a snapshot from the last sample.
+		// It is not a live clock.
+		// It must not tick between the two reconciles.
 		Expect(*second.Status.TimeToEvictionSeconds).To(Equal(*first.Status.TimeToEvictionSeconds))
 	})
 
 	It("writes status when a new sample arrives", func() {
-		// Second-aligned seed times, as the real sensor is (see the
-		// spec above): otherwise the refetched MeasurementTime differs
-		// from the sample and fakes a new sample on every reconcile.
+		// Use second-aligned seed times.
+		// The real sensor also uses second alignment.
+		// See the spec above.
+		// Without alignment, MeasurementTime differs after refetch.
+		// That difference fakes a new sample at each reconcile.
 		now := time.Now().Truncate(time.Second)
 		reconciler := &StorageCheckpointPolicyReconciler{
 			Client:   k8sClient,
@@ -277,10 +296,13 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 	})
 
 	It("writes status when the level changes with no new sample", func() {
-		// Second-aligned seed times, as the real sensor is (see the
-		// first spec): otherwise the refetched MeasurementTime differs
-		// from the sample and the write would be faked by the precision
-		// artifact, not by the level change this spec is proving.
+		// Use second-aligned seed times.
+		// The real sensor also uses second alignment.
+		// See the first spec.
+		// Without alignment, MeasurementTime differs after refetch.
+		// That precision artifact can fake the status write.
+		// The level change must cause the write in this spec.
+		// This spec proves that level-change path.
 		now := time.Now().Truncate(time.Second)
 		reconciler := &StorageCheckpointPolicyReconciler{
 			Client:   k8sClient,
@@ -301,8 +323,11 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, key, first)).To(Succeed())
 		Expect(first.Status.Phase).To(Equal("Normal"))
 
-		// Lower the ceiling below the projected TTE: same samples, no new
-		// fetch, but the level must still escalate and be written.
+		// Lower the ceiling below the projected TTE.
+		// Keep the same samples.
+		// Do not fetch a new sample.
+		// The level must still rise.
+		// The controller must still write that rise.
 		ceiling := int64(1100)
 		first.Spec.PolicyThresholdBytes = &ceiling
 		Expect(k8sClient.Update(ctx, first)).To(Succeed())
@@ -317,13 +342,18 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 	})
 
 	It("persists a pause confirmed on a tick with no new sample", func() {
-		// A pause that succeeds on a watch-triggered tick (no new
-		// sample, no level change) must still be written: act() decides
-		// from the persisted Paused flag, so a discarded confirmation
-		// is re-issued on the next poll — and a duplicate resume
-		// restarts the app's ramp. The flaky app fails its first
-		// pause, then succeeds. The Pod needs a PodIP and the Policy
-		// an app port, or act() returns early.
+		// A pause can succeed on a watch-triggered tick.
+		// That tick can have no new sample and no level change.
+		// The controller must still write that pause.
+		// act() reads the saved Paused flag.
+		// The controller issues the pause again at the next poll.
+		// It does that if it discards the confirmation.
+		// A duplicate resume restarts the app ramp.
+		// The flaky app fails its first pause.
+		// It then succeeds.
+		// The Pod needs a PodIP.
+		// The Policy needs an app port.
+		// Without those values, act() returns early.
 		big := newPod("big-pause", "1Gi")
 		Expect(k8sClient.Create(ctx, big)).To(Succeed())
 		big.Status.PodIP = testPodIP
@@ -336,9 +366,13 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			}).Should(BeTrue())
 		})
 
-		// Second-aligned seed times, as the real sensor is (see the
-		// first spec): 800 -> 900 MiB at 10 MiB/s against a 1Gi limit
-		// is Critical, so act() pauses.
+		// Use second-aligned seed times.
+		// The real sensor also uses second alignment.
+		// See the first spec.
+		// Usage rises 800 -> 900 MiB at 10 MiB/s.
+		// The limit is 1Gi.
+		// That state is Critical.
+		// act() thus pauses the app.
 		now := time.Now().Truncate(time.Second)
 		app := &flakyApp{}
 		reconciler := &StorageCheckpointPolicyReconciler{
@@ -363,8 +397,9 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			return n
 		}
 
-		// First tick: the pause fails, but the new sample opens the
-		// gate, so status is written with Paused false.
+		// First tick: the pause fails.
+		// The new sample opens the write gate.
+		// Status thus shows Paused as false.
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pauseCalls()).To(Equal(1))
@@ -374,9 +409,10 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(first.Status.Phase).To(Equal("Critical"))
 		Expect(first.Status.Paused).To(BeFalse())
 
-		// Second tick, no new sample: the retry succeeds. The
-		// confirmation must be persisted even though nothing else
-		// changed.
+		// Second tick: no new sample arrives.
+		// The retry succeeds.
+		// Save that confirmation in status.
+		// Save it even with no other change.
 		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pauseCalls()).To(Equal(2))
@@ -386,8 +422,9 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(second.Status.Paused).To(BeTrue())
 		Expect(second.Status.PausedPodUID).To(Equal(string(big.UID)))
 
-		// Third tick, a new sample arrives: the pause is already
-		// confirmed, so act() must not call the app again.
+		// Third tick: a new sample arrives.
+		// The pause is already confirmed.
+		// act() must not call the app again.
 		reconciler.samples.append(big.UID, measure.Sample{
 			Time: now, Fetched: now, UsedBytes: 950 << 20,
 		})
@@ -413,8 +450,10 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 
-		// Seed an in-progress incident: a paused Pod with a checkpoint and
-		// a cleanup in flight. The next reconcile must clear all of it.
+		// Seed an incident in progress.
+		// The Pod is paused.
+		// A checkpoint and a cleanup are in flight.
+		// The next reconcile must clear all that state.
 		seeded := &storagev1alpha1.StorageCheckpointPolicy{}
 		Expect(k8sClient.Get(ctx, key, seeded)).To(Succeed())
 		seeded.Status.Paused = true
@@ -520,7 +559,8 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			Recorder: &stubEvents{},
 			Usage:    failingUsage{err: errors.New("kubelet down")},
 		}
-		// The fixture Policy has no pollInterval, so the default 10s applies.
+		// The fixture Policy has no pollInterval.
+		// The default 10s interval thus applies.
 		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(3 * 10 * time.Second))
@@ -533,7 +573,10 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 			Scheme:   k8sClient.Scheme(),
 			Recorder: &stubEvents{},
 		}
-		// 800 to 900 bytes in 10s against a 1000-byte limit: 10 B/s, 10s to go.
+		// Usage rises from 800 to 900 bytes in 10s.
+		// The limit is 1000 bytes.
+		// Velocity is 10 B/s.
+		// TTE is 10s.
 		reconciler.samples.append(smaller.UID, measure.Sample{
 			Time: now.Add(-10 * time.Second), Fetched: now.Add(-10 * time.Second), UsedBytes: 800,
 		})
@@ -550,11 +593,13 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.ObservedUsageBytes).To(Equal(int64(900)))
 		Expect(updated.Status.VelocityBytesPerSec).To(BeNumerically("~", 10, 1e-6))
 		Expect(updated.Status.TimeToEvictionSeconds).NotTo(BeNil())
-		// The TTE is computed from the projected usage, not the last reading:
-		// the last sample is stamped at the start of this second and the
-		// reconcile runs up to 2s later, so the projection shortens the 10s
-		// reading-based TTE by the sub-2s age. It can only shorten it, never
-		// lengthen it, while the Pod is still growing.
+		// Compute TTE from projected usage, not the last reading.
+		// The last sample time is the start of this second.
+		// Reconcile runs up to 2s later.
+		// Projection thus shortens the 10s reading-based TTE.
+		// It shortens TTE by the sample age, which is under 2s.
+		// Projection can only shorten TTE during Pod growth.
+		// It can never lengthen TTE during Pod growth.
 		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically(">", 8))
 		Expect(*updated.Status.TimeToEvictionSeconds).To(BeNumerically("<=", 10))
 		Expect(updated.Status.EstimateQuality).To(Equal("ok"))
@@ -562,7 +607,9 @@ var _ = Describe("StorageCheckpointPolicy Controller", func() {
 		Expect(updated.Status.MeasurementTime).NotTo(BeNil())
 		Expect(updated.Status.MeasurementTime.Time.Equal(now)).To(BeTrue())
 		Expect(updated.Status.WindowSeconds).To(BeNumerically("~", 10, 1e-6))
-		// 10s to the limit is inside T_required, so the warning rule says Critical.
+		// TTE is 10s.
+		// That value is inside T_required.
+		// The warning rule thus gives Critical.
 		Expect(updated.Status.Phase).To(Equal("Critical"))
 	})
 })

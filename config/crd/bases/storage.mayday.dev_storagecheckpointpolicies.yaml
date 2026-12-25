@@ -17,8 +17,8 @@ spec:
   - name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: StorageCheckpointPolicy is the Schema for the storagecheckpointpolicies
-          API
+        description: StorageCheckpointPolicy is the schema for the storagecheckpointpolicies
+          API.
         properties:
           apiVersion:
             description: |-
@@ -38,11 +38,11 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of StorageCheckpointPolicy
+            description: spec defines the desired state of StorageCheckpointPolicy.
             properties:
               appEndpoint:
-                description: AppEndpoint is the application contract base port/path
-                  inside the Pod.
+                description: AppEndpoint sets the port and base path for the application
+                  contract in the Pod.
                 properties:
                   basePath:
                     type: string
@@ -54,25 +54,28 @@ spec:
                 type: object
               cleanupRoots:
                 description: |-
-                  CleanupRoots are the roots the app may offer cleanup candidates from.
-                  The controller never widens this list.
+                  CleanupRoots lists the roots from which the app can offer cleanup
+                  candidates. The controller never widens this list.
                 items:
                   type: string
                 type: array
               policyThresholdBytes:
                 description: |-
-                  PolicyThresholdBytes is an optional hard ceiling below the Pod limit, in
-                  bytes. A trigger aid only - TTE drives action.
+                  PolicyThresholdBytes sets an optional hard ceiling below the Pod limit.
+                  The value is in bytes. Use it only as a trigger aid. TTE drives the action.
                 format: int64
                 type: integer
               pollInterval:
                 default: 10s
                 description: |-
-                  PollInterval is the kubelet Summary API poll interval. Default "10s";
-                  use "11s" to drift against kubelet's 10s housekeeping. Selected Pods only.
+                  PollInterval sets the kubelet Summary API poll interval.
+                  The default value is "10s". Use "11s" to drift against the kubelet
+                  10s housekeeping cycle. This interval applies to selected Pods only.
                 type: string
               selector:
-                description: Label selector for the Pods this Policy protects. Required.
+                description: |-
+                  Selector is the label selector for the Pods this Policy protects.
+                  This field is required.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -118,7 +121,7 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               storage:
-                description: Storage is the S3-compatible checkpoint target.
+                description: Storage sets the S3-compatible checkpoint target.
                 properties:
                   bucket:
                     type: string
@@ -137,68 +140,73 @@ spec:
             - storage
             type: object
           status:
-            description: status defines the observed state of StorageCheckpointPolicy
+            description: status defines the observed state of StorageCheckpointPolicy.
             properties:
               checkpointAttempts:
                 description: CheckpointAttempts counts failed attempts for the current
                   generation.
                 type: integer
               checkpointError:
-                description: CheckpointError is the last failure reason, empty after
-                  success.
+                description: |-
+                  CheckpointError records the last failure reason.
+                  The value is empty after success.
                 type: string
               checkpointGeneration:
                 description: |-
-                  CheckpointGeneration is the generation currently being created or
-                  verified. It is 0 until the first Critical phase.
+                  CheckpointGeneration records the generation under creation or
+                  verification. The value is 0 until the first Critical phase.
                 format: int64
                 type: integer
               checkpointLevel:
                 description: |-
-                  CheckpointLevel is the highest verification level proven: none,
-                  transport, metadata, checksum, readback or restore (Section 9.2).
+                  CheckpointLevel records the highest proven verification level.
+                  The levels are none, transport, metadata, checksum, readback, and
+                  restore. See Section 9.2.
                 type: string
               checkpointSizeBytes:
-                description: CheckpointSizeBytes is the size the app reported for
-                  the checkpoint.
+                description: CheckpointSizeBytes records the checkpoint size that the app
+                  reported.
                 format: int64
                 type: integer
               checkpointState:
-                description: CheckpointState is the app's checkpoint state, or verified/failed.
+                description: CheckpointState records the app checkpoint state, or verified/failed.
                 type: string
               cleanupAttempts:
                 description: CleanupAttempts counts failed cleanup attempts for the
                   current generation.
                 type: integer
               cleanupError:
-                description: CleanupError is the last cleanup failure, empty after
-                  success.
+                description: |-
+                  CleanupError records the last cleanup failure.
+                  The value is empty after success.
                 type: string
               cleanupMeasured:
                 description: |-
-                  CleanupMeasured is true once reclaimed bytes came from the Summary API,
-                  not from the app's filesystem estimate.
+                  CleanupMeasured is true when the Summary API supplies the reclaimed
+                  bytes. An app filesystem estimate does not make it true.
                 type: boolean
               cleanupState:
-                description: CleanupState is pending|done|failed for the current generation.
+                description: CleanupState records pending|done|failed for the current generation.
                 type: string
               cleanupUsageBeforeBytes:
                 description: |-
-                  CleanupUsageBeforeBytes is the measured usage just before cleanup, so
-                  reclaimed bytes can be verified from the same accounting source.
+                  CleanupUsageBeforeBytes records the measured usage immediately before
+                  cleanup. Use the same accounting source to verify reclaimed bytes.
                 format: int64
                 type: integer
               conditions:
                 description: |-
-                  conditions represent the current state of the StorageCheckpointPolicy resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
+                  Conditions show the current state of the StorageCheckpointPolicy resource.
+                  Each condition has a unique type. Each condition shows the status of
+                  one resource aspect.
 
                   Standard condition types include:
                   - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
+                  - "Progressing": the resource is in creation or update
+                  - "Degraded": the resource failed to reach its desired state.
+                    The resource can also fail to maintain its desired state.
 
-                  The status of each condition is one of True, False, or Unknown.
+                  Each condition status is True, False, or Unknown.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -258,24 +266,24 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               estimateQuality:
-                description: 'EstimateQuality classifies the estimate: ok|insufficient|stale.'
+                description: 'EstimateQuality shows the estimate quality: ok|insufficient|stale.'
                 enum:
                 - ok
                 - insufficient
                 - stale
                 type: string
               lastCheckpointGeneration:
-                description: LastCheckpointGeneration is the last verified checkpoint
+                description: LastCheckpointGeneration records the last verified checkpoint
                   generation.
                 format: int64
                 type: integer
               lastCleanupGeneration:
-                description: LastCleanupGeneration is the generation whose cleanup
-                  finished.
+                description: LastCleanupGeneration records the last generation that finished
+                  cleanup.
                 format: int64
                 type: integer
               lastCleanupReport:
-                description: LastCleanupReport is the last reclamation report.
+                description: LastCleanupReport records the last reclamation report.
                 properties:
                   candidateBytes:
                     format: int64
@@ -292,37 +300,39 @@ spec:
                 type: object
               measurementTime:
                 description: |-
-                  MeasurementTime is the kubelet timestamp of the newest sample; its age is
-                  now minus this value.
+                  MeasurementTime records the kubelet timestamp of the newest sample.
+                  Subtract this value from now to get the sample age.
                 format: date-time
                 type: string
               observedPod:
                 description: |-
-                  ObservedPod is the selected Pod this status describes: the worst Pod
-                  (smallest time-to-threshold first, then most storage). Per-Pod detail
-                  stays in events and logs.
+                  ObservedPod identifies the selected Pod for this status.
+                  The controller selects the worst Pod. It ranks the smallest
+                  time-to-threshold first. It then ranks the most storage. Events and
+                  logs hold the per-Pod detail.
                 type: string
               observedUsageBytes:
                 description: |-
-                  ObservedUsageBytes is the last measured ephemeral-storage usage of
-                  ObservedPod.
+                  ObservedUsageBytes records the last measured ephemeral-storage usage
+                  of ObservedPod.
                 format: int64
                 type: integer
               paused:
                 description: |-
-                  Paused is true once the app confirmed a pause, false once it confirmed
-                  a resume. It is the durable record of the last confirmed pause state:
-                  a failed pause leaves it false, so the next reconcile retries instead
-                  of assuming the app is paused.
+                  Paused is true after the app confirms a pause. Paused is false after
+                  the app confirms a resume. This field durably records the last
+                  confirmed pause state. A failed pause leaves Paused false. The next
+                  reconcile then retries the pause. The controller does not assume that
+                  the app is paused.
                 type: boolean
               pausedPodUID:
                 description: |-
-                  PausedPodUID is the Pod the pause confirmation belongs to. A pause is
-                  confirmed per Pod: a replacement Pod with the same name is not treated
-                  as paused.
+                  PausedPodUID identifies the Pod for the pause confirmation.
+                  The controller confirms a pause for each Pod. A replacement Pod with
+                  the same name does not count as paused.
                 type: string
               phase:
-                description: 'Phase is the current workflow state: Normal|Notice|Warning|Critical|Recovery.'
+                description: 'Phase shows the current workflow state: Normal|Notice|Warning|Critical|Recovery.'
                 enum:
                 - Normal
                 - Notice
@@ -331,25 +341,26 @@ spec:
                 - Recovery
                 type: string
               recoveryStartedAt:
-                description: RecoveryStartedAt is when Recovery began after verified
-                  reclamation.
+                description: RecoveryStartedAt records the start time of Recovery after
+                  verified reclamation.
                 format: date-time
                 type: string
               sampleCount:
-                description: SampleCount is the number of samples in the estimate's
+                description: SampleCount records the number of samples in the estimate
                   window.
                 type: integer
               tteSeconds:
-                description: TimeToEvictionSeconds is nil when unknown; never carry
-                  a fake number.
+                description: |-
+                  TimeToEvictionSeconds is nil when the value is unknown.
+                  Never store a fake number in this field.
                 type: number
               velocityBytesPerSec:
-                description: VelocityBytesPerSec is the measured growth velocity.
+                description: VelocityBytesPerSec records the measured growth velocity.
                 type: number
               windowSeconds:
                 description: |-
-                  WindowSeconds is the time from the oldest to the newest sample used by
-                  the estimate.
+                  WindowSeconds records the time between the oldest and newest samples.
+                  The estimate uses these samples.
                 type: number
             type: object
         required:

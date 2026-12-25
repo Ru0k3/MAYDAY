@@ -18,7 +18,7 @@ package predict
 
 import "time"
 
-// Level is a workflow state from Section 7.
+// Level gives a workflow state from Section 7.
 type Level string
 
 const (
@@ -29,7 +29,9 @@ const (
 	LevelRecovery Level = "Recovery"
 )
 
-// Required is T_required, split once per boundary so no phase is counted twice.
+// Required gives T_required.
+// It splits T_required once at each boundary.
+// Thus the code counts no phase twice.
 type Required struct {
 	Pause      time.Duration
 	Checkpoint time.Duration
@@ -39,23 +41,28 @@ type Required struct {
 	Buffer     time.Duration
 }
 
-// Total sums the intervention phases.
+// Total adds the intervention phases.
 func (r Required) Total() time.Duration {
 	return r.Pause + r.Checkpoint + r.Upload + r.Verify + r.Cleanup + r.Buffer
 }
 
-// uploadMillisPerMiB is the measured checkpoint throughput from Benchmark 2
-// (docs/BUILD-NOTES.md): create, multipart upload, stat, full read-back and
-// re-hash take about 8.9 ms per MiB, linear in size, three runs on k3d
-// against SeaweedFS. The measurement covers create and read-back too, so
-// using it for Upload alone — with Checkpoint and Verify kept as separate
-// guesses — stays conservative.
+// uploadMillisPerMiB gives measured checkpoint throughput from Benchmark 2.
+// See docs/BUILD-NOTES.md for the measurement.
+// Create, multipart upload, stat, full read-back, and re-hash take about 8.9
+// ms per MiB.
+// Time grows linearly with size.
+// Three runs on k3d against SeaweedFS gave this result.
+// The measurement also covers create and read-back.
+// Using it only for Upload stays conservative.
+// Checkpoint and Verify remain separate guesses.
 const uploadMillisPerMiB = 8.9
 
-// UploadDuration estimates the upload time for a checkpoint of sizeBytes
-// from measured throughput. The checkpoint taken at crisis time is about
-// the threshold size, so callers pass the threshold; that overestimates the
-// upload for a checkpoint taken earlier, which warns earlier, not later.
+// UploadDuration estimates upload time for a sizeBytes checkpoint.
+// It uses measured throughput.
+// A crisis-time checkpoint has about the threshold size.
+// Thus callers pass the threshold size.
+// This choice overestimates upload time for an earlier checkpoint.
+// It warns earlier, not later.
 func UploadDuration(sizeBytes int64) time.Duration {
 	if sizeBytes <= 0 {
 		return 0
@@ -63,36 +70,42 @@ func UploadDuration(sizeBytes int64) time.Duration {
 	return time.Duration(float64(sizeBytes) * uploadMillisPerMiB * float64(time.Millisecond) / float64(1<<20))
 }
 
-// WarningConfig is the time budget used by the Section 6 warning rule.
+// WarningConfig gives the time budget for the Section 6 warning rule.
 type WarningConfig struct {
 	Required       Required
 	DecisionMargin time.Duration
 }
 
-// ForSize returns a copy of the config with Upload sized from measured
-// throughput for a checkpoint of sizeBytes. With no threshold (sizeBytes
-// <= 0) there is no TTE, so the budget never decides anything and Upload
-// stays zero.
+// ForSize returns a config copy.
+// It sizes Upload from measured throughput for a sizeBytes checkpoint.
+// sizeBytes <= 0 means no threshold exists.
+// Then no TTE exists.
+// The budget then decides nothing.
+// Upload stays zero.
 func (c WarningConfig) ForSize(sizeBytes int64) WarningConfig {
 	c.Required.Upload = UploadDuration(sizeBytes)
 	return c
 }
 
-// Risk is one risk path's current reading. Pod limit today; node pressure
-// plugs into the same shape once its threshold is verified.
+// Risk gives the current reading for one risk path.
+// Today the path is the Pod limit.
+// Node pressure will use the same shape later.
+// First, the code must verify its threshold.
 type Risk struct {
 	UsageBytes             int64
 	ThresholdBytes         int64
 	TimeToThresholdSeconds *float64
-	// Quality is the Estimate quality behind the TTE. A nil TTE means "not
-	// growing" only when the estimate is ok; stale or thin data keeps the
-	// current level.
+	// Quality gives the Estimate quality behind the TTE.
+	// A nil TTE means "not growing" only for an ok estimate.
+	// Stale data keeps the current level.
+	// Thin data also keeps the current level.
 	Quality string
 }
 
-// NextLevel applies the warning rule with hysteresis: escalation is immediate,
-// de-escalation must clear a multiple of the entry threshold, so a reading that
-// hovers on a boundary cannot flap.
+// NextLevel applies the warning rule with hysteresis.
+// It escalates at once.
+// De-escalation must clear a multiple of the entry threshold.
+// Thus a boundary-hovering reading cannot flap.
 func NextLevel(current Level, risk Risk, cfg WarningConfig) Level {
 	if current == "" {
 		current = LevelNormal
@@ -100,8 +113,8 @@ func NextLevel(current Level, risk Risk, cfg WarningConfig) Level {
 
 	candidate := classify(risk, cfg)
 	if current == LevelRecovery {
-		// Recovery ends explicitly (Section 8.4); only a warning or worse pulls
-		// it back out early.
+		// Recovery ends only by an explicit step (Section 8.4).
+		// Only Warning or a worse level pulls it out early.
 		if severity(candidate) >= severity(LevelWarning) {
 			return candidate
 		}
@@ -118,14 +131,17 @@ func NextLevel(current Level, risk Risk, cfg WarningConfig) Level {
 		tte = *risk.TimeToThresholdSeconds
 	}
 
-	// A flat or falling series has no finite TTE. That is evidence of safety
-	// only when the estimate itself is trustworthy; stale or thin data keeps
-	// the level it has.
+	// A flat series has no finite TTE.
+	// A falling series also has no finite TTE.
+	// This fact shows safety only for a trustworthy estimate.
+	// Stale data keeps the current level.
+	// Thin data also keeps the current level.
 	unknownIsSafe := !known && risk.Quality == QualityOK
 
 	switch current {
 	case LevelCritical:
-		// Stay critical until usage has actually fallen, not just the slope.
+		// Stay at Critical until usage actually falls.
+		// A slope change alone does not end Critical.
 		if risk.ThresholdBytes > 0 && risk.UsageBytes >= int64(0.95*float64(risk.ThresholdBytes)) {
 			return LevelCritical
 		}
@@ -161,9 +177,11 @@ func classify(risk Risk, cfg WarningConfig) Level {
 	case tte <= warning:
 		return LevelWarning
 	case tte <= 2*warning:
-		// shortcut: the Notice band is 2x the warning budget. The step-10
-		// traces score Warning lead time, not the Notice band, so no trace
-		// evidence supports a different multiplier; 2x stays an untuned guess.
+		// Shortcut: the Notice band equals 2x the warning budget.
+		// Step-10 traces score Warning lead time.
+		// They do not score the Notice band.
+		// Thus no trace evidence supports another multiplier.
+		// The 2x value remains an untuned guess.
 		return LevelNotice
 	default:
 		return LevelNormal

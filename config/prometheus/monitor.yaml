@@ -1,4 +1,3 @@
-# Prometheus Monitor Service (Metrics)
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -11,15 +10,17 @@ metadata:
 spec:
   endpoints:
     - path: /metrics
-      port: https # Ensure this is the name of the port that exposes HTTPS metrics
+      port: https # Use the name of the port that exposes HTTPS metrics.
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        # TODO(user): The option insecureSkipVerify: true is not recommended for production since it disables
-        # certificate verification, exposing the system to potential man-in-the-middle attacks.
-        # For production environments, it is recommended to use cert-manager for automatic TLS certificate management.
-        # To apply this configuration, enable cert-manager and use the patch located at config/prometheus/servicemonitor_tls_patch.yaml,
-        # which securely references the certificate from the 'metrics-server-cert' secret.
+        # TODO(user): Do not use insecureSkipVerify: true in production.
+        # It disables certificate verification.
+        # This can allow a man-in-the-middle attack.
+        # In production, use cert-manager to manage TLS certificates automatically.
+        # To use this config, enable cert-manager.
+        # Then use the patch at config/prometheus/servicemonitor_tls_patch.yaml.
+        # The patch references the certificate in the 'metrics-server-cert' secret in a secure way.
         insecureSkipVerify: true
   selector:
     matchLabels:

@@ -1,8 +1,11 @@
-# Example workload for the Section 11 contract and the Section 8.2 probe split.
+# This example workload uses the Section 11 contract.
+# It also uses the Section 8.2 probe split.
 # Build: CGO_ENABLED=0 go build -o pillow-app ./examples/pillow-app
-# The readiness probe must be fast (periodSeconds: 2, failureThreshold: 1) so a
-# pause removes the Pod from the Service quickly. Liveness must never depend on
-# the draining flag: a restart would throw away the state MAYDAY is protecting.
+# Make the readiness probe fast.
+# Set periodSeconds: 2 and failureThreshold: 1.
+# A pause then removes the Pod from the Service quickly.
+# Never base liveness on the draining flag.
+# A restart would discard the state that MAYDAY protects.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

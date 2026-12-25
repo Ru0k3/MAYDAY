@@ -44,8 +44,11 @@ func benchPod(name string) corev1.Pod {
 	}
 }
 
-// One sample each means no velocity and no TTE for either Pod, so the
-// no-TTE ordering decides: most storage, then name.
+// Give each Pod one sample.
+// Neither Pod then has velocity or TTE.
+// The no-TTE order decides the rank.
+// Most storage ranks first.
+// Name then breaks the tie.
 func TestWorstPodTieIsStable(t *testing.T) {
 	a, b := benchPod("bench-a"), benchPod("bench-b")
 	r := &StorageCheckpointPolicyReconciler{}
@@ -80,7 +83,7 @@ const (
 	podB   = "pod-b"
 )
 
-// mbPod is a Pod with a 1000MB ephemeral-storage limit.
+// mbPod returns a Pod with a 1000MB ephemeral-storage limit.
 func mbPod(name string) corev1.Pod {
 	return mbPodLimit(name, "1000M")
 }
@@ -96,7 +99,8 @@ func mbPodLimit(name, limit string) corev1.Pod {
 	}
 }
 
-// addSeriesMB appends samples 10s apart ending at now, values in MB.
+// addSeriesMB appends MB samples at 10s intervals.
+// The last sample ends at now.
 func addSeriesMB(r *StorageCheckpointPolicyReconciler, uid string, now time.Time, valuesMB ...int64) {
 	for i, v := range valuesMB {
 		at := now.Add(time.Duration(i-len(valuesMB)+1) * 10 * time.Second)
@@ -104,9 +108,14 @@ func addSeriesMB(r *StorageCheckpointPolicyReconciler, uid string, now time.Time
 	}
 }
 
-// The decision example: Pod A 900MB/1000MB at 1MB/s (TTE 100s), Pod B
-// 700MB/1000MB at 30MB/s (TTE 10s). Percent-full picks A; TTE-first
-// must pick B, the real danger.
+// Use this decision example.
+// Pod A uses 900MB of 1000MB at 1MB/s.
+// Pod A TTE is 100s.
+// Pod B uses 700MB of 1000MB at 30MB/s.
+// Pod B TTE is 10s.
+// Percent full picks Pod A.
+// TTE-first ranking must pick Pod B.
+// Pod B is the real danger.
 func TestSelectWorstTTEBeatsPercent(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{}
 	now := time.Now()
@@ -123,8 +132,9 @@ func TestSelectWorstTTEBeatsPercent(t *testing.T) {
 	}
 }
 
-// A flat Pod below the 95% guardrail has no TTE and ranks after every
-// TTE Pod, even at 94% full.
+// A flat Pod below the 95% guardrail has no TTE.
+// It ranks after each TTE Pod.
+// This rank applies even at 94% full.
 func TestSelectWorstNoTTERanksAfterTTE(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{}
 	now := time.Now()
@@ -138,15 +148,17 @@ func TestSelectWorstNoTTERanksAfterTTE(t *testing.T) {
 	}
 }
 
-// Guardrail: a 99% full Pod with no TTE ranks with a synthetic 60s —
-// ahead of a 500s countdown, behind a real 10s countdown. The synthetic
-// value is ranking only; the estimate still reports no TTE.
+// Guardrail: a 99% full Pod with no TTE ranks at a synthetic 60s.
+// It ranks ahead of a 500s countdown.
+// It ranks behind a real 10s countdown.
+// Use the synthetic value only for ranking.
+// The estimate still reports no TTE.
 func TestSelectWorstNearLineNoTTEGuardrail(t *testing.T) {
 	now := time.Now()
 
 	r := &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-near", now, 990, 990, 990)
-	addSeriesMB(r, "pod-slow", now, 480, 490, 500) // 1MB/s, TTE 500s
+	addSeriesMB(r, "pod-slow", now, 480, 490, 500) // Rate 1MB/s; TTE 500s.
 	pick, ok := r.selectWorst(&storagev1alpha1.StorageCheckpointPolicy{},
 		[]corev1.Pod{mbPod("pod-slow"), mbPod("pod-near")}, time.Minute)
 	if !ok || pick.pod.Name != "pod-near" {
@@ -158,7 +170,7 @@ func TestSelectWorstNearLineNoTTEGuardrail(t *testing.T) {
 
 	r = &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-near", now, 990, 990, 990)
-	addSeriesMB(r, "pod-fast", now, 100, 400, 700) // 30MB/s, TTE 10s
+	addSeriesMB(r, "pod-fast", now, 100, 400, 700) // Rate 30MB/s; TTE 10s.
 	pick, ok = r.selectWorst(&storagev1alpha1.StorageCheckpointPolicy{},
 		[]corev1.Pod{mbPod("pod-near"), mbPod("pod-fast")}, time.Minute)
 	if !ok || pick.pod.Name != "pod-fast" {
@@ -166,7 +178,8 @@ func TestSelectWorstNearLineNoTTEGuardrail(t *testing.T) {
 	}
 }
 
-// A Pod at the line ranks with TTE 0, ahead of a fast-growing Pod.
+// A Pod at the line ranks with TTE 0.
+// It ranks ahead of a fast-growing Pod.
 func TestSelectWorstAtLineIsTop(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{}
 	now := time.Now()
@@ -180,12 +193,16 @@ func TestSelectWorstAtLineIsTop(t *testing.T) {
 	}
 }
 
-// Equal TTE: most storage (highest percent of limit) wins.
+// Equal TTE gives the win to most storage.
+// Most storage means the highest percent of limit.
 func TestSelectWorstEqualTTEMostStorageWins(t *testing.T) {
 	r := &StorageCheckpointPolicyReconciler{}
 	now := time.Now()
-	// Both grow at 2MB/s with 200MB left: TTE 100s each. Pod A is 80% of
-	// its 1000MB limit, Pod B 60% of its 500MB limit.
+	// Both Pods grow at 2MB/s.
+	// Both have 200MB left.
+	// Each TTE is 100s.
+	// Pod A uses 80% of its 1000MB limit.
+	// Pod B uses 60% of its 500MB limit.
 	addSeriesMB(r, "pod-a", now, 760, 780, 800)
 	addSeriesMB(r, podB, now, 260, 280, 300)
 
@@ -196,8 +213,10 @@ func TestSelectWorstEqualTTEMostStorageWins(t *testing.T) {
 	}
 }
 
-// Stickiness: during an active incident the status Pod stays worst unless
-// the challenger is Critical with less than half its TTE.
+// Stickiness: the status Pod stays worst during an active incident.
+// A challenger can replace it only in one case.
+// The challenger must be Critical.
+// Its TTE must be less than half the status Pod TTE.
 func TestSelectWorstStickiness(t *testing.T) {
 	policy := func(phase, observed string) *storagev1alpha1.StorageCheckpointPolicy {
 		p := &storagev1alpha1.StorageCheckpointPolicy{}
@@ -207,8 +226,11 @@ func TestSelectWorstStickiness(t *testing.T) {
 	}
 	now := time.Now()
 
-	// Current pod-a TTE 100s, challenger pod-b TTE 10s and Critical:
-	// 10 < 100/2, so the challenger takes over even mid-incident.
+	// Current pod-a TTE is 100s.
+	// Challenger pod-b TTE is 10s.
+	// Challenger pod-b is Critical.
+	// 10 is less than 100/2.
+	// The challenger thus takes over during the incident.
 	r := &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-a", now, 880, 890, 900)
 	addSeriesMB(r, podB, now, 100, 400, 700)
@@ -218,19 +240,24 @@ func TestSelectWorstStickiness(t *testing.T) {
 		t.Fatalf("critical challenger: selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 
-	// Current pod-a TTE 30s, challenger pod-b TTE 20s: both Critical, but
-	// 20 is not less than half of 30, so the incident Pod stays worst.
+	// Current pod-a TTE is 30s.
+	// Challenger pod-b TTE is 20s.
+	// Both Pods are Critical.
+	// 20 is not less than half of 30.
+	// The incident Pod thus stays worst.
 	r = &StorageCheckpointPolicyReconciler{}
-	addSeriesMB(r, "pod-a", now, 925, 940, 955) // 1.5MB/s, 45MB left, TTE 30s
-	addSeriesMB(r, podB, now, 600, 700, 800)    // 10MB/s, 200MB left, TTE 20s
+	addSeriesMB(r, "pod-a", now, 925, 940, 955) // Rate 1.5MB/s; 45MB left; TTE 30s.
+	addSeriesMB(r, podB, now, 600, 700, 800)    // Rate 10MB/s; 200MB left; TTE 20s.
 	pick, ok = r.selectWorst(policy("Critical", "pod-a"),
 		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
 	if !ok || pick.pod.Name != "pod-a" {
 		t.Fatalf("near challenger: selectWorst = %s/%t, want pod-a/true (stickiness)", pick.pod.Name, ok)
 	}
 
-	// Replacement Pod reusing the incident Pod's name (pause confirmed for
-	// a different UID) gets no stickiness: plain TTE order applies.
+	// A replacement Pod reuses the incident Pod name.
+	// The pause confirmation belongs to a different UID.
+	// The replacement Pod gets no stickiness.
+	// Plain TTE order applies.
 	r = &StorageCheckpointPolicyReconciler{}
 	addSeriesMB(r, "pod-a", now, 880, 890, 900)
 	addSeriesMB(r, podB, now, 100, 400, 700)
@@ -242,7 +269,9 @@ func TestSelectWorstStickiness(t *testing.T) {
 		t.Fatalf("replaced incident Pod: selectWorst = %s/%t, want pod-b/true", pick.pod.Name, ok)
 	}
 
-	// No active incident: plain TTE order, pod-b wins.
+	// No incident is active.
+	// Plain TTE order applies.
+	// pod-b wins.
 	pick, ok = r.selectWorst(policy("Normal", "pod-a"),
 		[]corev1.Pod{mbPod("pod-a"), mbPod(podB)}, time.Minute)
 	if !ok || pick.pod.Name != podB {

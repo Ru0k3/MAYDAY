@@ -9,7 +9,7 @@ metadata:
 spec:
   replicas: {{ .Values.replicaCount }}
   {{- if not .Values.leaderElection }}
-  # A single controller without leader election must not run two Pods.
+  # Run only one Pod for a controller without leader election.
   strategy:
     type: Recreate
   {{- end }}

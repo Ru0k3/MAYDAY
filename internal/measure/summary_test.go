@@ -23,8 +23,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// Shape taken from a live k3s v1.37 node: Pods carry "ephemeral-storage",
-// containers carry rootfs/logs instead, volumes carry usedBytes.
+// This shape comes from a live k3s v1.37 node.
+// Pods carry "ephemeral-storage".
+// Containers carry rootfs and logs instead. Volumes carry usedBytes.
 const summaryFixture = `{
   "node": {"nodeName": "node-a", "fs": {"usedBytes": 1}},
   "pods": [

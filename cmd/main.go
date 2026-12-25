@@ -22,8 +22,9 @@ import (
 	"os"
 	"time"
 
-	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
-	// to ensure that exec-entrypoint and run can make use of them.
+	// Import all Kubernetes client auth plugins.
+	// Examples include Azure, GCP, OIDC, and others.
+	// The exec entrypoint and run command use these plugins.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -94,10 +95,11 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	// if the enable-http2 flag is false (the default), http/2 should be disabled
-	// due to its vulnerabilities. More specifically, disabling http/2 will
-	// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
-	// Rapid Reset CVEs. For more information see:
+	// Disable HTTP/2 when the enable-http2 flag is false.
+	// False is the default value. HTTP/2 has known vulnerabilities.
+	// Disabling HTTP/2 prevents exposure to two CVEs.
+	// The CVEs are HTTP/2 Stream Cancellation and Rapid Reset.
+	// See these advisories:
 	// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
 	// - https://github.com/advisories/GHSA-4374-p667-p6c8
 	disableHTTP2 := func(c *tls.Config) {
@@ -109,7 +111,6 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
-	// Initial webhook TLS options
 	webhookTLSOpts := tlsOpts
 	webhookServerOptions := webhook.Options{
 		TLSOpts: webhookTLSOpts,
@@ -127,8 +128,8 @@ func main() {
 
 	webhookServer := webhook.NewServer(webhookServerOptions)
 
-	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
-	// More info:
+	// The file 'config/default/kustomization.yaml' enables the metrics endpoint.
+	// The metrics options configure the server. See:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
 	metricsServerOptions := metricsserver.Options{
@@ -138,21 +139,25 @@ func main() {
 	}
 
 	if secureMetrics {
-		// FilterProvider is used to protect the metrics endpoint with authn/authz.
-		// These configurations ensure that only authorized users and service accounts
-		// can access the metrics endpoint. The RBAC are configured in 'config/rbac/kustomization.yaml'. More info:
+		// FilterProvider protects the metrics endpoint with authn and authz.
+		// Only authorized users can access the metrics endpoint.
+		// Only authorized service accounts can access the metrics endpoint.
+		// The file 'config/rbac/kustomization.yaml' configures the RBAC. See:
 		// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/filters#WithAuthenticationAndAuthorization
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
-	// If the certificate is not specified, controller-runtime will automatically
-	// generate self-signed certificates for the metrics server. While convenient for development and testing,
-	// this setup is not recommended for production.
+	// Without a specified certificate, controller-runtime automatically
+	// generates self-signed certificates for the metrics server.
+	// This setup suits development and testing.
+	// Do not use this setup in production.
 	//
-	// TODO(user): If you enable certManager, uncomment the following lines:
-	// - [METRICS-WITH-CERTS] at config/default/kustomization.yaml to generate and use certificates
-	// managed by cert-manager for the metrics server.
-	// - [PROMETHEUS-WITH-CERTS] at config/prometheus/kustomization.yaml for TLS certification.
+	// TODO(user): To enable certManager, uncomment these lines:
+	// - [METRICS-WITH-CERTS] at config/default/kustomization.yaml.
+	//   This line generates and uses cert-manager certificates.
+	//   The certificates are for the metrics server.
+	// - [PROMETHEUS-WITH-CERTS] at config/prometheus/kustomization.yaml.
+	//   This line enables TLS certification.
 	if len(metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
 			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
@@ -169,16 +174,19 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "79d8821d.mayday.dev",
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
+		// LeaderElectionReleaseOnCancel lets the leader step down voluntarily.
+		// The leader steps down when the Manager ends.
+		// Enable it only if the binary ends immediately after the Manager stops.
+		// Otherwise, this setting is unsafe.
+		// This setting significantly speeds up voluntary leader transitions.
+		// The new leader does not wait for LeaseDuration first.
 		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
+		// In the default scaffold, the program ends immediately.
+		// It ends after the manager stops.
+		// Enabling this option is safe in that scaffold.
+		// Do not enable it if any operation runs after the manager stops.
+		// One example is cleanup.
+		// Such an operation can make this option unsafe.
 		// LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
@@ -186,19 +194,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The manager does not expose a kubernetes.Interface, and the kubelet
-	// Summary call needs a raw REST client, so this clientset is built from
-	// the manager's own config (shared, not a second config). It stays
-	// (audit 8, gap 3, Dec 10): the manager's typed client has no raw
-	// path — its SubResource Get decodes into a typed object and cannot
-	// fetch /api/v1/nodes/<node>/proxy/stats/summary as bytes — and the
-	// only alternative, hand-rolling rest.RESTClientFor, would duplicate
-	// client-go's own config defaults (GroupVersion, APIPath,
-	// NegotiatedSerializer) for a second client object anyway. The
-	// clientset holds no informers or cache, so its cost is one extra
-	// connection pool, not a second watch. Removing it for real would need
-	// controller-runtime to expose a raw REST client, or the Summary fetch
-	// to move out of this process — both out of v0.1 scope.
+	// The manager does not expose a kubernetes.Interface.
+	// The kubelet Summary call needs a raw REST client.
+	// Build this clientset from the manager config.
+	// The clientset shares that config. It does not use a second config.
+	// Keep this clientset (audit 8, gap 3, Dec 10).
+	// The manager typed client has no raw path.
+	// Its SubResource Get decodes into a typed object.
+	// It cannot fetch /api/v1/nodes/<node>/proxy/stats/summary as bytes.
+	// The only alternative is hand-rolled rest.RESTClientFor.
+	// That alternative duplicates the client-go config defaults.
+	// The defaults include GroupVersion, APIPath, and NegotiatedSerializer.
+	// It still creates a second client object.
+	// The clientset holds no informers or cache.
+	// Its cost is one extra connection pool.
+	// It does not add a second watch.
+	// Real removal needs one of two changes.
+	// Controller-runtime must expose a raw REST client.
+	// Or, the Summary fetch must move out of this process.
+	// Both changes are outside v0.1 scope.
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "Failed to create clientset")

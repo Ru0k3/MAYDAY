@@ -1,4 +1,4 @@
-## Append samples of your project ##
+# Add sample resources for your project below.
 resources:
 - storage_v1alpha1_storagecheckpointpolicy.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

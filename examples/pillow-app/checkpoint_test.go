@@ -162,7 +162,8 @@ func TestCheckpointRerunsFailedGeneration(t *testing.T) {
 	if got.State != "pending" {
 		t.Fatalf("state = %q, want pending: a failed generation must re-run, not replay", got.State)
 	}
-	// Not draining, so the re-run fails again, with the new error, not the old.
+	// The app does not drain. Thus, the re-run fails again.
+	// It reports the new error, not the old error.
 	eventually(t, "the re-run to fail", func() bool {
 		return a.checkpointStatus(5).State == stateFailed
 	})

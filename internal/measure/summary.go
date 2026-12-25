@@ -15,7 +15,8 @@ limitations under the License.
 */
 
 // Package measure reads ephemeral-storage usage from the kubelet Summary API.
-// It returns bytes and timestamps only; prediction lives in another package.
+// It returns only bytes and timestamps.
+// Prediction lives in another package.
 package measure
 
 import (
@@ -29,50 +30,54 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// Sample is one timestamped ephemeral-storage reading for a Pod.
+// Sample holds one timestamped ephemeral-storage reading for a Pod.
 type Sample struct {
-	// Time is the kubelet's own timestamp for the reading.
+	// Time is the kubelet timestamp for the reading.
 	Time time.Time
-	// Fetched is when the controller received it; poll scheduling uses this.
+	// Fetched records when the controller received the reading.
+	// Poll scheduling uses Fetched.
 	Fetched   time.Time
 	UsedBytes int64
 }
 
-// PodUsage is one Pod's reading from a node's Summary API.
+// PodUsage holds one Pod reading from a node Summary API.
 type PodUsage struct {
 	UID       types.UID
 	Namespace string
 	Name      string
-	// Time is the kubelet's timestamp for this reading.
+	// Time is the kubelet timestamp for this reading.
 	Time      time.Time
 	UsedBytes int64
-	// Measured is false when the kubelet sent no ephemeral-storage block for
-	// this Pod (older kubelets). Callers must not read UsedBytes then.
+	// Measured is false without an ephemeral-storage block for this Pod.
+	// Older kubelets can omit this block.
+	// Callers must not read UsedBytes in that case.
 	Measured bool
 }
 
-// Provider returns ephemeral-storage usage for every Pod on a node.
+// Provider returns ephemeral-storage usage for each Pod on a node.
 type Provider interface {
 	PodUsage(ctx context.Context, node string) (map[types.UID]PodUsage, error)
 }
 
 // Kubelet reads the Summary API through the API server node proxy.
-// Verified path on k3s v1.37: /api/v1/nodes/<node>/proxy/stats/summary.
-// The nodes/stats path does not exist there, and RBAC is nodes/proxy.
+// The verified path on k3s v1.37 is /api/v1/nodes/<node>/proxy/stats/summary.
+// The nodes/stats path does not exist on k3s v1.37. RBAC uses nodes/proxy.
 type Kubelet struct {
 	client kubernetes.Interface
 }
 
-// summaryTimeout bounds one Summary API call: a hung kubelet must not
-// freeze a Policy's polling until the process restarts.
+// summaryTimeout bounds one Summary API call.
+// A hung kubelet must not freeze Policy polling.
+// Polling must not wait for a process restart.
 const summaryTimeout = 5 * time.Second
 
-// NewKubelet returns a Provider backed by the Kubernetes API.
+// NewKubelet returns a Provider that uses the Kubernetes API.
 func NewKubelet(client kubernetes.Interface) *Kubelet {
 	return &Kubelet{client: client}
 }
 
-// PodUsage fetches and parses one node's Summary API response.
+// PodUsage fetches one node Summary API response.
+// It then parses the response.
 func (k *Kubelet) PodUsage(ctx context.Context, node string) (map[types.UID]PodUsage, error) {
 	ctx, cancel := context.WithTimeout(ctx, summaryTimeout)
 	defer cancel()
@@ -85,8 +90,9 @@ func (k *Kubelet) PodUsage(ctx context.Context, node string) (map[types.UID]PodU
 	return Parse(raw)
 }
 
-// Parse normalises a Summary API response. Only the fields MAYDAY uses are
-// decoded; unknown fields are ignored on purpose.
+// Parse normalizes a Summary API response.
+// It decodes only the fields that MAYDAY uses.
+// It ignores unknown fields on purpose.
 func Parse(raw []byte) (map[types.UID]PodUsage, error) {
 	var summary struct {
 		Pods []struct {
@@ -122,7 +128,7 @@ func Parse(raw []byte) (map[types.UID]PodUsage, error) {
 	return usage, nil
 }
 
-// fsStats is the shape the kubelet uses for filesystem statistics.
+// fsStats matches the kubelet filesystem statistics shape.
 type fsStats struct {
 	Time      metav1.Time `json:"time"`
 	UsedBytes int64       `json:"usedBytes"`

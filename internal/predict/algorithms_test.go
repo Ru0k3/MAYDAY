@@ -68,7 +68,8 @@ func TestAlgorithmsAgreeOnLinearGrowth(t *testing.T) {
 
 func TestMedianSlopeRejectsOneOutlier(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	// True rate 10MiB/s; the middle sample is a one-off 50MiB jump.
+	// The true rate is 10MiB/s.
+	// The middle sample jumps 50MiB once.
 	samples := series(base,
 		0, 100<<20, 400<<20, 450<<20, 500<<20, 550<<20, 600<<20)
 
@@ -84,7 +85,7 @@ func TestMedianSlopeRejectsOneOutlier(t *testing.T) {
 
 func TestWindowIgnoresOlderHistory(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	// An old fast segment must not leak into a six-interval window.
+	// An old fast segment must not enter the six-interval window.
 	usage := []int64{0, 500 << 20, 600 << 20, 700 << 20, 800 << 20, 900 << 20, 1000 << 20, 1100 << 20, 1200 << 20}
 	samples := series(base, usage...)
 
@@ -100,7 +101,8 @@ func TestEwmaWeightsNewestInterval(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	samples := series(base, 0, 0, 0, 100<<20)
 	got := EstimateWith(AlgorithmEWMA, samples, 0, base, 0, 0).VelocityBytesPerSec
-	// Slopes 0, 0, 10MiB/s: 0.4*10 after one non-zero interval.
+	// The slopes are 0, 0, and 10MiB/s.
+	// One non-zero interval gives 0.4*10.
 	want := ewmaAlpha * float64(100<<20) / 10
 	if math.Abs(got-want) > 1e-6 {
 		t.Errorf("ewma = %v, want %v", got, want)
@@ -127,7 +129,7 @@ func TestAlgorithmsHandleFlatAndFalling(t *testing.T) {
 
 func TestBurstSlopeKeepsLastInterval(t *testing.T) {
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	// Flat, then an 80MiB jump in the last 10s.
+	// Usage stays flat, then jumps 80MiB in the last 10s.
 	samples := series(base, 0, 0, 0, 0, 0, 0, 80<<20)
 
 	smoothed := EstimateWith(AlgorithmRegression, samples, 0, base, 0, 0).VelocityBytesPerSec

@@ -104,10 +104,10 @@ func TestManageCleanupSendsApprovedOnly(t *testing.T) {
 	}
 }
 
-// TestManageCleanupRejectsCandidatesOutsideRoots is the controller-side
-// root gate: when the manifest reports its base directory, a candidate
-// that resolves outside the Policy's roots is never sent for deletion,
-// even though the app marked it approved.
+// TestManageCleanupRejectsCandidatesOutsideRoots checks the controller root gate.
+// The manifest reports its base directory.
+// The controller must not send a candidate outside the Policy roots for deletion.
+// This rule applies even if the app approved the candidate.
 func TestManageCleanupRejectsCandidatesOutsideRoots(t *testing.T) {
 	policy, pod, status := cleanupFixture()
 	policy.Spec.CleanupRoots = []string{"/data/output"}
@@ -138,10 +138,13 @@ func TestManageCleanupRejectsCandidatesOutsideRoots(t *testing.T) {
 	}
 }
 
-// TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour: a manifest that
-// reports no base directory, or a relative one the controller cannot
-// resolve against absolute roots, cannot be checked — so its approved
-// candidates are sent as before and the app enforces the roots.
+// TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour checks unusable base directories.
+// A manifest can report no base directory.
+// It can also report a relative base directory.
+// The controller cannot resolve a relative directory against absolute roots.
+// The controller cannot check candidates in either case.
+// It sends approved candidates as before.
+// The app enforces the roots.
 func TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour(t *testing.T) {
 	for _, baseDir := range []string{"", "data"} {
 		policy, pod, status := cleanupFixture()
@@ -166,8 +169,10 @@ func TestManageCleanupWithoutUsableBaseDirKeepsOldBehaviour(t *testing.T) {
 	}
 }
 
-// TestManageCheckpointRetriesFailedCleanup keeps a verified generation's failed
-// cleanup reachable on later reconciles, so the attempt cap and a retry both work.
+// TestManageCheckpointRetriesFailedCleanup keeps failed cleanup reachable on later reconciles.
+// The generation is already verified.
+// This lets the attempt cap work.
+// It also lets a retry work.
 func TestManageCheckpointRetriesFailedCleanup(t *testing.T) {
 	policy, pod, status := cleanupFixture()
 	status.CleanupState = stateFailed
@@ -267,7 +272,7 @@ func TestVerifyReclamationUsesMeasuredDrop(t *testing.T) {
 		t.Fatalf("reclaimed = %d, want the measured 600", status.LastCleanupReport.ReclaimedBytes)
 	}
 
-	// A later increase must not erase the measured drop.
+	// A later usage increase must not erase the measured drop.
 	status.ObservedUsageBytes = 900
 	verifyReclamation(status, &changed)
 	if status.LastCleanupReport.ReclaimedBytes != 600 {
@@ -275,11 +280,13 @@ func TestVerifyReclamationUsesMeasuredDrop(t *testing.T) {
 	}
 }
 
-// TestVerifyReclamationAcceptsZeroReport is the zero-reclamation liveness
-// rule: when the app reported zero reclaimed bytes there is no Summary drop
-// to wait for, so the reclamation is measured at zero instead of holding
-// the Pod paused forever. When the app reported more than zero, a flat
-// Summary sample is just stale and the measurement keeps waiting.
+// TestVerifyReclamationAcceptsZeroReport checks the zero-reclamation liveness rule.
+// The app can report zero reclaimed bytes.
+// The controller must not wait for a Summary drop.
+// It measures reclamation at zero.
+// This prevents a Pod pause with no end.
+// If the app reports more than zero, treat a flat Summary sample as stale.
+// Keep waiting to measure reclamation.
 func TestVerifyReclamationAcceptsZeroReport(t *testing.T) {
 	zero := &storagev1alpha1.StorageCheckpointPolicyStatus{
 		CleanupState:            stateDone,
@@ -306,10 +313,11 @@ func TestVerifyReclamationAcceptsZeroReport(t *testing.T) {
 	}
 }
 
-// TestCleanupLeaseIsStablePerGeneration keeps the fencing token tied to the
-// Policy UID and generation: two Policies cannot accept each other's reports,
-// and a retry for the same generation reuses the same token so the app can
-// replay a completed cleanup.
+// TestCleanupLeaseIsStablePerGeneration ties the fencing token to Policy identity.
+// The token uses the Policy UID and generation.
+// Two Policies must not accept each other's reports.
+// A retry for the same generation reuses the same token.
+// The app can then replay a completed cleanup.
 func TestCleanupLeaseIsStablePerGeneration(t *testing.T) {
 	policy, pod, status := cleanupFixture()
 	policy.UID = types.UID("policy-a")

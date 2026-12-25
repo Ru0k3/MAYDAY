@@ -29,7 +29,7 @@ import (
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
 )
 
-// Selector fixtures shared by the field-index tests.
+// The field-index tests share these selector fixtures.
 const (
 	testLabelTier = "tier"
 	testTierAPI   = "api"
@@ -64,11 +64,13 @@ func testPolicy(name, namespace string, selector metav1.LabelSelector) *storagev
 	}
 }
 
-// TestPoliciesForPodFindsOnlySelectorsThatMatch pins the field-index
-// mapping: a Pod event enqueues the Policies whose selector matches the
-// Pod, and no others — including a policy that shares two labels with the
-// Pod (enqueued once), a matchExpressions-only policy (found through the
-// expressions bucket), and policies in another namespace (never).
+// TestPoliciesForPodFindsOnlySelectorsThatMatch pins the field-index mapping.
+// A Pod event enqueues each Policy with a matching selector.
+// It enqueues no other Policy.
+// A Policy can share two labels with the Pod.
+// The event still enqueues that Policy once.
+// The lookup finds a matchExpressions-only Policy through the expressions bucket.
+// The event must never enqueue Policies from another namespace.
 func TestPoliciesForPodFindsOnlySelectorsThatMatch(t *testing.T) {
 	ns := testNamespace
 	policies := []*storagev1alpha1.StorageCheckpointPolicy{
@@ -118,9 +120,11 @@ func TestPoliciesForPodFindsOnlySelectorsThatMatch(t *testing.T) {
 	}
 }
 
-// TestPoliciesForPodWithoutIndexEnqueuesNothing: when the field index is
-// not registered the lookups fail, so no Pod event is enqueued and the Pod
-// is picked up on the next poll instead. This must not panic.
+// TestPoliciesForPodWithoutIndexEnqueuesNothing checks a missing field index.
+// Without registration, the index lookups fail.
+// The function enqueues no request for the Pod event.
+// The next poll picks up the Pod instead.
+// This path must not panic.
 func TestPoliciesForPodWithoutIndexEnqueuesNothing(t *testing.T) {
 	policies := []*storagev1alpha1.StorageCheckpointPolicy{
 		testPolicy("web", testNamespace, metav1.LabelSelector{MatchLabels: map[string]string{testAppName: testAppWeb}}),
@@ -132,9 +136,10 @@ func TestPoliciesForPodWithoutIndexEnqueuesNothing(t *testing.T) {
 	}
 }
 
-// TestPolicySelectorIndexKeys pins the index buckets: one "key=value" key
-// per matchLabels entry, the expressions-only key when there are no
-// matchLabels, and no keys for an empty selector.
+// TestPolicySelectorIndexKeys pins the index buckets.
+// Each matchLabels entry gives one "key=value" key.
+// With no matchLabels, the function gives the expressions-only key.
+// An empty selector gives no keys.
 func TestPolicySelectorIndexKeys(t *testing.T) {
 	policy := testPolicy("p", testNamespace, metav1.LabelSelector{
 		MatchLabels: map[string]string{testAppName: testAppWeb, testLabelTier: testTierAPI},

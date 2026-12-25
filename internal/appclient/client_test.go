@@ -28,8 +28,10 @@ import (
 	"time"
 )
 
-// Shared test fixtures: the Pod IP used in endpoint URLs, and the base dir
-// and one of its roots for the cleanup-root checks.
+// These fixtures are shared test values.
+// testPodIP is the Pod IP in endpoint URLs.
+// testBaseDir is the base directory for cleanup-root checks.
+// testRootDir is one root under testBaseDir.
 const (
 	testPodIP    = "10.0.0.1"
 	testBaseDir  = "/data"
@@ -58,7 +60,7 @@ func TestEndpointURL(t *testing.T) {
 	}
 }
 
-// serverEndpoint turns an httptest server URL into an Endpoint.
+// serverEndpoint converts an httptest server URL to an Endpoint.
 func serverEndpoint(t *testing.T, raw string) Endpoint {
 	t.Helper()
 	u, err := url.Parse(raw)
@@ -169,8 +171,9 @@ func TestTimeout(t *testing.T) {
 	}
 }
 
-// A hanging pause must fail at the pause/resume bound, not the shared
-// client timeout, so the controller's short retry stays in the margin.
+// A hanging pause must fail at the pause and resume bound.
+// It must not wait for the shared client timeout.
+// The controller short retry then stays in the margin.
 func TestPauseTimeoutBound(t *testing.T) {
 	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

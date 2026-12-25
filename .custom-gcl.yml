@@ -1,11 +1,12 @@
 # This file configures golangci-lint with module plugins.
-# When you run 'make lint', it will automatically build a custom golangci-lint binary
-# with all the plugins listed below.
+# Run 'make lint' to build a custom golangci-lint binary automatically.
+# The binary includes all plugins in the list below.
 #
 # See: https://golangci-lint.run/plugins/module-plugins/
 version: v2.13.1
 plugins:
-  # logcheck validates structured logging calls and parameters (e.g., balanced key-value pairs)
+  # logcheck checks structured logging calls and parameters.
+  # Example: it checks for balanced key-value pairs.
   - module: "sigs.k8s.io/logtools"
     import: "sigs.k8s.io/logtools/logcheck/gclplugin"
     version: latest

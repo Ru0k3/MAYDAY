@@ -14,8 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package checkpoint applies Section 9.2: a checkpoint is verified, or it did
-// not happen. It holds no Kubernetes types so the six checks stay unit-testable.
+// Package checkpoint applies Section 9.2.
+// A checkpoint counts only after verification.
+// An unverified checkpoint did not happen.
+// This package holds no Kubernetes types.
+// The six checks therefore stay unit-testable.
 package checkpoint
 
 import (
@@ -25,7 +28,7 @@ import (
 	"github.com/Ru0k3/MAYDAY/internal/appclient"
 )
 
-// Level is how far a checkpoint has been proven. Deletion needs LevelRestore.
+// Level shows the proven checkpoint level. Deletion needs LevelRestore.
 type Level int
 
 const (
@@ -57,15 +60,18 @@ func (l Level) String() string {
 // AtLeast reports whether l proves at least want.
 func (l Level) AtLeast(want Level) bool { return l >= want }
 
-// Expect is what the controller asked for. A report for another generation or
-// workload is not this checkpoint, however healthy it looks.
+// Expect records the controller request.
+// A report for another generation is not this checkpoint.
+// A report for another workload is not this checkpoint.
+// A healthy appearance does not change this rule.
 type Expect struct {
 	Generation int64
 	WorkloadID string
 }
 
-// Verify returns the highest level the report proves, or an error when the
-// report contradicts the request. An in-progress report is (LevelNone, nil).
+// Verify returns the highest level that the report proves.
+// It returns an error if the report contradicts the request.
+// An in-progress report returns (LevelNone, nil).
 func Verify(status appclient.CheckpointStatus, expect Expect) (Level, error) {
 	if status.State == "failed" {
 		return LevelNone, fmt.Errorf("checkpoint generation %d failed: %s", status.Generation, status.Error)
@@ -104,7 +110,7 @@ func Verify(status appclient.CheckpointStatus, expect Expect) (Level, error) {
 	return level, nil
 }
 
-// validChecksum accepts the sha256 form the contract uses.
+// validChecksum accepts the sha256 form in the contract.
 func validChecksum(s string) bool {
 	hex, ok := strings.CutPrefix(s, "sha256:")
 	if !ok || len(hex) != 64 {

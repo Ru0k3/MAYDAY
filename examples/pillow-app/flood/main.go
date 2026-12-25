@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command flood is the Section 14.3 sustained-flood client. It posts upload
-// jobs with the retry behaviour Section 8.4 asks of clients: full-jitter
-// exponential backoff, Retry-After honoured, a retry budget of about 10% of the
-// offered jobs, capped attempts and an idempotency key on every job.
+// Command flood is the Section 14.3 sustained-flood client.
+// It posts upload jobs with Section 8.4 client retry behaviour.
+// It uses full-jitter exponential backoff. It honours Retry-After.
+// Its retry budget is about 10% of offered jobs.
+// It caps attempts. It puts an idempotency key on each job.
 //
-// It reports what happened instead of hiding shed work: ok, shed, retries.
+// It reports ok, shed, and retries.
+// It does not hide shed work.
 package main
 
 import (
@@ -45,16 +47,18 @@ type budget struct {
 	last   time.Time
 }
 
-// newBudget allows a retry pool of about 10% of the offered jobs, refilled over
-// five seconds. It caps the retry rate; it does not make the backlog disappear.
+// newBudget allows a retry pool of about 10% of offered jobs.
+// The pool refills over five seconds.
+// It caps the retry rate. It does not remove the backlog.
 func newBudget(jobs int) *budget {
 	max := math.Max(1, float64(jobs)/10)
 	return &budget{tokens: max, max: max, rate: max / 5, last: time.Now()}
 }
 
-// take waits up to maxWait for a retry token. It rate-limits retries instead of
-// dropping work the moment the pool is empty; a job is shed only when its
-// attempt cap is reached.
+// take waits up to maxWait for a retry token.
+// It limits the retry rate.
+// It does not drop work when the pool becomes empty.
+// Shed a job only after it reaches its attempt cap.
 func (b *budget) take(maxWait time.Duration) bool {
 	deadline := time.Now().Add(maxWait)
 	for {
@@ -175,7 +179,8 @@ func do(client *http.Client, url string, id, attempts int, b *budget, c *counter
 	}
 }
 
-// nextWait is full-jitter exponential backoff, never shorter than Retry-After.
+// nextWait gives full-jitter exponential backoff.
+// The wait is never shorter than Retry-After.
 func nextWait(retryAfter string, attempt int) time.Duration {
 	ceiling := time.Second << min(attempt-1, 5)
 	if seconds, err := strconv.Atoi(retryAfter); err == nil {

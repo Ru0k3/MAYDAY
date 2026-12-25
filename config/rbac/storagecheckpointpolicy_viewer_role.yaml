@@ -1,9 +1,10 @@
-# This rule is not used by the project mayday itself.
-# It is provided to allow the cluster admin to help manage permissions for users.
+# MAYDAY itself does not use this rule.
+# The cluster admin can use it to manage user permissions.
 #
-# Grants read-only access to storage.mayday.dev resources.
-# This role is intended for users who need visibility into these resources
-# without permissions to modify them. It is ideal for monitoring purposes and limited-access viewing.
+# This role grants read-only access to storage.mayday.dev resources.
+# Give it to users who need to see these resources.
+# These users cannot modify the resources.
+# Use it for monitoring and limited-access viewing.
 
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

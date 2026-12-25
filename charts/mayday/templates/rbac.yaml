@@ -1,5 +1,5 @@
 {{- if .Values.rbac.create }}
-# Keep these rules in sync with config/rbac/role.yaml (make manifests).
+# Sync these rules with config/rbac/role.yaml (`make manifests`).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -35,14 +35,20 @@ func TestRequiredTotal(t *testing.T) {
 	}
 }
 
-// TestShippedCleanupBudget pins the controller's warningConfig Cleanup value
-// and the bands it produces for a 1 GiB threshold (decision, 10 Dec 2026;
-// see docs/BUILD-NOTES.md). Cleanup stays 3s: the slowest measured cleanup
-// is 2.057s (step 7 timing runs) and the 8s figure from the node-wide API
-// stall was never a measured cleanup duration — the stall run's cleanup
-// took 0.66ms from the replay cache. Raising Cleanup moves every band by
-// the same amount, so a change here must also re-tune the live-check recipe
-// and the dead-reckoning replay tests that pin these lines.
+// TestShippedCleanupBudget locks warningConfig Cleanup in the controller.
+// It also locks the bands for a 1 GiB threshold.
+// The decision date is 10 Dec 2026.
+// See docs/BUILD-NOTES.md.
+// Cleanup stays 3s.
+// The slowest measured cleanup takes 2.057s.
+// Step 7 timing runs gave that value.
+// The 8s value came from a node-wide API stall.
+// Nobody measured 8s as a cleanup duration.
+// Cleanup in the stall run took 0.66ms from the replay cache.
+// A Cleanup increase moves each band by the same amount.
+// Thus a change here must also re-tune two test sets.
+// Re-tune the live-check recipe.
+// Also re-tune the dead-reckoning replay tests that lock these lines.
 func TestShippedCleanupBudget(t *testing.T) {
 	cfg := dca1620Budget()
 	if got := cfg.Required.Cleanup; got != 3*time.Second {
@@ -68,9 +74,11 @@ func TestShippedCleanupBudget(t *testing.T) {
 	}
 }
 
-// TestUploadDurationFromMeasuredThroughput pins the Benchmark 2 measurement
-// (docs/BUILD-NOTES.md): about 8.9 ms per MiB, so a 1 GiB checkpoint takes
-// about 9.1s, close to the measured 9.16s.
+// TestUploadDurationFromMeasuredThroughput locks the Benchmark 2 measurement.
+// See docs/BUILD-NOTES.md.
+// Throughput is about 8.9 ms per MiB.
+// Thus a 1 GiB checkpoint takes about 9.1s.
+// This value is close to the measured 9.16s.
 func TestUploadDurationFromMeasuredThroughput(t *testing.T) {
 	for _, tt := range []struct {
 		size int64
@@ -78,9 +86,9 @@ func TestUploadDurationFromMeasuredThroughput(t *testing.T) {
 	}{
 		{0, 0},
 		{-1, 0},
-		{1 << 20, 8900 * time.Microsecond},  // 8.9 ms per MiB
-		{100 << 20, 890 * time.Millisecond}, // measured 1.04s for the full pipeline
-		{1 << 30, 9113*time.Millisecond + 600*time.Microsecond}, // measured 9.16s
+		{1 << 20, 8900 * time.Microsecond},  // 8.9 ms for each MiB.
+		{100 << 20, 890 * time.Millisecond}, // The full pipeline measured 1.04s.
+		{1 << 30, 9113*time.Millisecond + 600*time.Microsecond}, // Measurement gave 9.16s.
 	} {
 		if got := UploadDuration(tt.size); got != tt.want {
 			t.Errorf("UploadDuration(%d) = %s, want %s", tt.size, got, tt.want)
@@ -99,7 +107,7 @@ func TestUploadDurationFromMeasuredThroughput(t *testing.T) {
 
 func TestNextLevel(t *testing.T) {
 	cfg := WarningConfig{
-		Required:       Required{Buffer: 60 * time.Second}, // warning budget 70s
+		Required:       Required{Buffer: 60 * time.Second}, // The warning budget is 70s.
 		DecisionMargin: 10 * time.Second,
 	}
 
@@ -139,8 +147,8 @@ func TestNextLevel(t *testing.T) {
 	}
 }
 
-// TestNextLevelNoFlap replays readings that alternate across a boundary. Without
-// hysteresis the level would change on every sample.
+// TestNextLevelNoFlap replays readings across a boundary in turn.
+// Without hysteresis, the level changes at each sample.
 func TestNextLevelNoFlap(t *testing.T) {
 	cfg := WarningConfig{
 		Required:       Required{Buffer: 60 * time.Second},

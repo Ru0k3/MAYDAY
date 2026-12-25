@@ -26,15 +26,12 @@ import (
 	"time"
 )
 
-// Shared test fixtures.
 const (
 	testBasePath   = "/mayday"
 	testPodUID     = "pod-uid"
 	testImageName  = "a.jpg"
 	testImageNameB = "b.jpg"
 	testLeaseID    = "lease-1"
-	// testFileContent and testFileContentB are the contents written
-	// into the test image files.
 	testFileContent  = "aaaa"
 	testFileContentB = "bbbb"
 )
@@ -87,7 +84,7 @@ func post(t *testing.T, url string) *http.Response {
 	return resp
 }
 
-// closeBody checks the error from closing a test response body.
+// closeBody closes a test response body and checks the error.
 func closeBody(t *testing.T, resp *http.Response) {
 	t.Helper()
 	if err := resp.Body.Close(); err != nil {
@@ -123,7 +120,7 @@ func TestPauseStopsFillAndKeepsLiveness(t *testing.T) {
 		t.Errorf("healthz while paused = %d, want 200", got)
 	}
 
-	// Let any in-flight write finish, then confirm the fill has stopped.
+	// Let in-flight writes finish. Then confirm that fill stopped.
 	time.Sleep(50 * time.Millisecond)
 	stopped := countFiles(t, a.dir)
 	time.Sleep(100 * time.Millisecond)
@@ -131,7 +128,7 @@ func TestPauseStopsFillAndKeepsLiveness(t *testing.T) {
 		t.Errorf("fill continued while paused: %d -> %d files", stopped, grew)
 	}
 
-	// Idempotent: a retried pause is still a success.
+	// A retried pause is idempotent. It still succeeds.
 	resp = post(t, srv.URL+"/mayday/pause")
 	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {

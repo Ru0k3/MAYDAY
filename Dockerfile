@@ -1,30 +1,33 @@
-# Build the manager binary
-# Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
+# Build the manager binary.
+# Set BASE_IMAGE to use a different registry. Example: docker.io/library/golang:1.26
 ARG BASE_IMAGE=golang:1.26
 FROM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
 WORKDIR /workspace
-# Copy the Go Modules manifests
+# Copy the Go module manifests.
 COPY go.mod go.mod
 COPY go.sum go.sum
-# cache deps before building and copying source so that we don't need to re-download as much
-# and so that source changes don't invalidate our downloaded layer
+# Cache dependencies before you copy the source code.
+# Then source changes do not remove the downloaded layer.
+# This reduces repeated downloads.
 RUN go mod download
 
-# Copy the Go source (relies on .dockerignore to filter)
+# Copy the Go source. The .dockerignore file filters the files.
 COPY . .
 
-# Build
-# the GOARCH has no default value to allow the binary to be built according to the host where the command
-# was called. For example, if we call make docker-build in a local env which has the Apple Silicon M1 SO
-# the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
-# by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
+# GOARCH has no default value.
+# Docker sets the target platform from the host that runs the command.
+# Example: run make docker-build on a local Apple Silicon M1 host.
+# Then BUILDPLATFORM is linux/arm64.
+# On Apple x86, BUILDPLATFORM is linux/amd64.
+# Keep GOARCH empty.
+# Then the container and its binary use the same platform.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager cmd/main.go
 
-# Use distroless as minimal base image to package the manager binary
-# Refer to https://github.com/GoogleContainerTools/distroless for more details
+# Use distroless as the small base image for the manager binary.
+# See https://github.com/GoogleContainerTools/distroless for more details.
 FROM gcr.io/distroless/static:nonroot
 WORKDIR /
 COPY --from=builder /workspace/manager .

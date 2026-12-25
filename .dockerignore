@@ -1,14 +1,14 @@
 # More info: https://docs.docker.com/engine/reference/builder/#dockerignore-file
-# Ignore everything by default and re-include only needed files
+# Ignore all files by default. Include only the necessary files again.
 **
 
-# Re-include Go source files (but not *_test.go)
-# If you use Podman, re-include your source directories by name,
-# such as !cmd, !api, and !internal.
+# Include Go source files again. Do not include *_test.go files.
+# If you use Podman, include your source directories by name.
+# Examples: !cmd, !api, and !internal.
 # See https://github.com/containers/buildah/issues/6417
 !**/*.go
 **/*_test.go
 
-# Re-include Go module files
+# Include Go module files again.
 !go.mod
 !go.sum

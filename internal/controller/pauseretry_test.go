@@ -33,9 +33,11 @@ import (
 	storagev1alpha1 "github.com/Ru0k3/MAYDAY/api/v1alpha1"
 )
 
-// A failed pause or resume must retry in seconds, not after a whole poll
-// interval: Warning starts with about 47s of TTE on a 1GiB Pod and saving
-// needs about 37s, so an 11s retry delay eats the whole decision margin.
+// A failed pause or resume must retry within seconds.
+// It must not wait for a whole poll interval.
+// Warning starts with about 47s of TTE on a 1GiB Pod.
+// Saving needs about 37s.
+// An 11s retry delay uses the whole decision margin.
 func TestPauseResumeFailureRequeuesFast(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -44,10 +46,13 @@ func TestPauseResumeFailureRequeuesFast(t *testing.T) {
 		appErr      error
 		wantRequeue time.Duration
 	}{
-		// At the limit the Pod is Critical, so act() tries to pause.
+		// At the limit, the Pod is Critical.
+		// act() therefore tries to pause it.
 		{name: "pause failure retries fast", usedBytes: 1000, appErr: errors.New("refused"), wantRequeue: 2 * time.Second},
 		{name: "pause success keeps poll interval", usedBytes: 1000, wantRequeue: 11 * time.Second},
-		// Paused flag persisted but level back to Normal: act() tries to resume.
+		// The stored Paused flag is true.
+		// The level is Normal again.
+		// act() therefore tries to resume the Pod.
 		{name: "resume failure retries fast", usedBytes: 100, paused: true, appErr: errors.New("refused"), wantRequeue: 2 * time.Second},
 		{name: "resume success keeps poll interval", usedBytes: 100, paused: true, wantRequeue: 11 * time.Second},
 	}

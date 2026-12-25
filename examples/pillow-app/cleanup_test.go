@@ -125,9 +125,9 @@ func TestCleanupDeletesApprovedAndReportsFourNumbers(t *testing.T) {
 	}
 }
 
-// TestCleanupReplaysCompletedLease is the Section 11 replay rule: a retried
-// call after a timeout must see the first call's result, not zeros for files
-// that are already gone.
+// TestCleanupReplaysCompletedLease checks the Section 11 replay rule.
+// A retry after a timeout must get the first result.
+// It must not get zeros for files that are gone.
 func TestCleanupReplaysCompletedLease(t *testing.T) {
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest, _ := a.candidates(gen)
@@ -137,7 +137,7 @@ func TestCleanupReplaysCompletedLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The retry sees an empty manifest because the file is already deleted.
+	// The retry gets an empty manifest. The file is already deleted.
 	second, err := a.runCleanup(appclient.CleanupRequest{Lease: lease})
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +170,8 @@ func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
 			manifest.Candidates[i].Approved = false
 		}
 	}
-	// A hostile path must not escape the root even if it claims approval.
+	// A hostile path must not escape the root.
+	// This rule applies even if the path claims approval.
 	manifest.Candidates = append(manifest.Candidates, appclient.CleanupCandidate{
 		Path: "../outside.jpg", Approved: true, SizeBytes: 10, Generation: gen,
 	})
@@ -193,7 +194,7 @@ func TestCleanupSkipsUnapprovedAndNonLocalPaths(t *testing.T) {
 }
 
 func TestCleanupEnforcesCleanupRoots(t *testing.T) {
-	// Roots that contain the app dir: the candidate is deleted.
+	// Use roots that contain the app dir. Delete the candidate.
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest, _ := a.candidates(gen)
 	result, err := a.runCleanup(appclient.CleanupRequest{
@@ -208,7 +209,7 @@ func TestCleanupEnforcesCleanupRoots(t *testing.T) {
 		t.Fatalf("reclaimed = %d, want 4", result.ReclaimedBytes)
 	}
 
-	// Roots that do not contain the app dir: the candidate is skipped.
+	// Use roots that do not contain the app dir. Skip the candidate.
 	b, gen2 := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest2, _ := b.candidates(gen2)
 	result, err = b.runCleanup(appclient.CleanupRequest{
@@ -227,8 +228,8 @@ func TestCleanupEnforcesCleanupRoots(t *testing.T) {
 	}
 }
 
-// auditActions reads the tombstone audit log for one cleanup and returns
-// the actions it recorded, in order.
+// auditActions reads the tombstone audit log for one cleanup.
+// It returns the recorded actions in order.
 func auditActions(t *testing.T, dir string, gen int64, leaseID string) []string {
 	t.Helper()
 	rel := filepath.Join(".mayday", "tombstones", fmt.Sprintf("%d-%s.jsonl", gen, strings.ReplaceAll(leaseID, "/", "_")))
@@ -271,7 +272,7 @@ func TestP99Hold(t *testing.T) {
 	if !ok || n != 100 || p99 != 100*time.Millisecond {
 		t.Fatalf("p99 = %s, n = %d, ok = %v, want 100ms, 100, true", p99, n, ok)
 	}
-	// The ring holds the last 256 samples.
+	// The ring keeps only the last 256 samples.
 	for range 300 {
 		a.recordHold(time.Millisecond)
 	}
@@ -282,12 +283,12 @@ func TestP99Hold(t *testing.T) {
 
 func TestDerivedGraceFromMeasuredHolds(t *testing.T) {
 	a := &app{grace: 2 * time.Second}
-	// Too few samples: the configured grace is the fallback.
+	// Use the configured grace as fallback for too few samples.
 	a.recordHold(10 * time.Millisecond)
 	if grace, _, _ := a.derivedGrace(); grace != 2*time.Second {
 		t.Fatalf("grace = %s, want the 2s fallback with too few samples", grace)
 	}
-	// Enough samples: p99 + 1s buffer.
+	// With enough samples, use p99 plus a 1s buffer.
 	for range 99 {
 		a.recordHold(10 * time.Millisecond)
 	}
@@ -295,7 +296,7 @@ func TestDerivedGraceFromMeasuredHolds(t *testing.T) {
 	if n != 100 || p99 != 10*time.Millisecond || grace != 10*time.Millisecond+time.Second {
 		t.Fatalf("grace = %s, p99 = %s, n = %d, want 1.01s, 10ms, 100", grace, p99, n)
 	}
-	// The cap: a huge p99 cannot push the grace past 30s.
+	// A huge p99 cannot push grace past the 30s cap.
 	b := &app{grace: 2 * time.Second}
 	for range 100 {
 		b.recordHold(60 * time.Second)
@@ -305,9 +306,9 @@ func TestDerivedGraceFromMeasuredHolds(t *testing.T) {
 	}
 }
 
-// TestCleanupRestoresHeldOpenFile is the Section 10.1 open-handle
-// revalidation: a reader still holding a tombstoned file outlived the grace,
-// so the file is restored, not deleted.
+// TestCleanupRestoresHeldOpenFile checks Section 10.1 open handles.
+// A reader holds a tombstoned file after grace.
+// Restore the file. Do not delete it.
 func TestCleanupRestoresHeldOpenFile(t *testing.T) {
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	manifest, err := a.candidates(gen)
@@ -338,16 +339,17 @@ func TestCleanupRestoresHeldOpenFile(t *testing.T) {
 	}
 }
 
-// TestCleanupRestoresOnLeaseExpiry is the Section 10.1 abort rule: when the
-// lease expires mid-cleanup, everything still tombstoned is restored —
-// nothing is stranded in trash.
+// TestCleanupRestoresOnLeaseExpiry checks the Section 10.1 abort rule.
+// The lease expires during cleanup.
+// Restore all tombstoned files. Leave no file in trash.
 func TestCleanupRestoresOnLeaseExpiry(t *testing.T) {
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent, testImageNameB: testFileContentB})
 	manifest, err := a.candidates(gen)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The lease is valid when cleanup starts but expires during the grace.
+	// The lease is valid at cleanup start.
+	// It expires during the grace period.
 	a.grace = 300 * time.Millisecond
 	lease := appclient.CleanupLease{ID: testLeaseID, ExpiresAt: time.Now().Add(20 * time.Millisecond), Generation: gen}
 	result, err := a.runCleanup(appclient.CleanupRequest{Lease: lease, Candidates: manifest.Candidates})
@@ -371,9 +373,9 @@ func TestCleanupRestoresOnLeaseExpiry(t *testing.T) {
 	}
 }
 
-// TestDeleteOneRestoresSupersededGeneration is the Section 10.1 generation
-// revalidation: a checkpoint that is no longer the verified one kills the
-// approval, and the file is restored.
+// TestDeleteOneRestoresSupersededGeneration checks Section 10.1.
+// The checkpoint is no longer the verified checkpoint.
+// This fact cancels approval. Restore the file.
 func TestDeleteOneRestoresSupersededGeneration(t *testing.T) {
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	byName := map[string]tarEntry{}
@@ -394,8 +396,8 @@ func TestDeleteOneRestoresSupersededGeneration(t *testing.T) {
 	if len(pending) != 1 {
 		t.Fatalf("pending = %d, want 1", len(pending))
 	}
-	// The generation is superseded after tombstoning: the checkpoint is no
-	// longer the verified one.
+	// Supersede the generation after tombstone.
+	// The checkpoint is no longer the verified checkpoint.
 	a.checkpoints[gen] = appclient.CheckpointStatus{State: stateFailed, WorkloadID: testPodUID}
 	if a.deleteOne(root, pending[0], record) {
 		t.Fatal("a superseded generation must not delete")
@@ -408,9 +410,10 @@ func TestDeleteOneRestoresSupersededGeneration(t *testing.T) {
 	}
 }
 
-// TestDeleteOneLeavesChangedTrashAlone is the audit-accuracy rule: when the
-// trash entry no longer holds the tombstoned file, the audit must say so —
-// it must not claim the file was restored when nothing came back.
+// TestDeleteOneLeavesChangedTrashAlone checks audit accuracy.
+// The trash entry no longer holds the tombstoned file.
+// The audit must state this fact.
+// It must not claim a restore if no file came back.
 func TestDeleteOneLeavesChangedTrashAlone(t *testing.T) {
 	a, gen := newCleanupApp(t, map[string]string{testImageName: testFileContent})
 	byName := map[string]tarEntry{}
@@ -431,7 +434,8 @@ func TestDeleteOneLeavesChangedTrashAlone(t *testing.T) {
 	if len(pending) != 1 {
 		t.Fatalf("pending = %d, want 1", len(pending))
 	}
-	// Replace the trash entry with a different file: same path, new inode.
+	// Replace the trash entry with a different file.
+	// Keep the same path. Use a new inode.
 	trashAbs := filepath.Join(a.dir, pending[0].trash)
 	if err := os.Remove(trashAbs); err != nil {
 		t.Fatal(err)

@@ -14,11 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command pillow-app is the Section 14.3 burst case: an image service that
-// writes processed images into a local directory until MAYDAY pauses it.
+// Command pillow-app is the Section 14.3 burst case.
+// The image service writes processed images to a local directory.
+// It writes until MAYDAY pauses it.
 //
-// It implements the Section 11 pause/resume contract and the Section 8.2 probe
-// split: /readyz fails while draining, /healthz never does.
+// It implements the Section 11 pause/resume contract.
+// It also implements the Section 8.2 probe split.
+// /readyz fails during drain. /healthz never fails.
 package main
 
 import (
@@ -41,19 +43,22 @@ type app struct {
 	dir      string
 	every    time.Duration
 	size     int64
-	// grace is how long a tombstoned file waits before the hard delete.
+	// grace gives the wait before hard deletion of a tombstoned file.
 	grace time.Duration
-	// block is the reusable payload every write copies.
+	// Each write copies the reusable block payload.
 	block []byte
-	// fillEnabled runs the background writer; flood tests drive intake instead.
+	// fillEnabled runs the background writer.
+	// Flood tests drive intake instead.
 	fillEnabled bool
 
-	// maxInflight caps concurrent jobs. rampHold is the Section 8.4 step
-	// duration after a resume; zero disables the ramp.
+	// maxInflight caps concurrent jobs.
+	// rampHold gives the Section 8.4 step time after resume.
+	// Zero disables the ramp.
 	maxInflight int
 	rampHold    time.Duration
-	// jobTime models processing cost: the job holds its slot at least this
-	// long, so the resume ramp meters throughput, not just concurrency.
+	// jobTime models processing cost.
+	// A job holds its slot for at least this time.
+	// The resume ramp then meters throughput and concurrency.
 	jobTime    time.Duration
 	intakeMu   sync.Mutex
 	inflight   int
@@ -61,32 +66,36 @@ type app struct {
 	rampActive bool
 	rampGen    int
 
-	// uploads replays a retried write. Idempotency-Key is the map key.
+	// uploads replays a retried write.
+	// Idempotency-Key is the map key.
 	uploadMu  sync.Mutex
 	uploads   map[string]int
 	uploadSeq atomic.Int64
 
-	// podUID is the workload identity the checkpoint reports; it comes from the
-	// Downward API so a replacement Pod cannot claim an older checkpoint.
+	// podUID is the workload identity in checkpoint reports.
+	// The Downward API gives this identity.
+	// A replacement Pod then cannot claim an older checkpoint.
 	podUID string
 	s3     s3Config
 
-	// writeMu quiesces the writer while a checkpoint is taken.
+	// writeMu quiesces the writer during checkpoint creation.
 	writeMu sync.Mutex
 
 	checkMu     sync.Mutex
 	checkpoints map[int64]appclient.CheckpointStatus
-	// entries is the file set each verified generation captured, so cleanup
-	// can only offer what the checkpoint actually holds.
+	// entries gives the files in each verified generation.
+	// Cleanup can offer only files in the checkpoint.
 	entries map[int64][]tarEntry
-	// cleanupResults replays a completed cleanup whose response was lost. The
-	// lease ID is stable per generation, so a retry finds it here instead of
-	// reporting zeros for files that are already gone.
+	// cleanupResults replays a completed cleanup after response loss.
+	// The lease ID is stable for each generation.
+	// A retry finds the result here.
+	// It does not report zeros for files that are gone.
 	cleanupResults map[string]appclient.CleanupResult
 
-	// holds records how long each file was held open (checkpoint reads and
-	// image writes), so the tombstone grace is derived from measured p99
-	// reader durations (Section 10.3) instead of a picked number.
+	// holds records each file hold time.
+	// Checkpoint reads and image writes give these times.
+	// Derive tombstone grace from measured p99 reader times.
+	// See Section 10.3. Do not use a fixed guess.
 	holdMu      sync.Mutex
 	holdSamples []time.Duration
 
@@ -107,9 +116,9 @@ func main() {
 	jobTime := flag.Duration("job-time", 0, "minimum duration of one upload job, simulating processing")
 	flag.Parse()
 
-	// The manifest reports this directory as the candidates' base, so it
-	// must be absolute: the controller can only check root membership
-	// against an absolute base.
+	// The manifest reports this directory as the candidate base.
+	// The path must be absolute.
+	// The controller checks root membership against an absolute base.
 	absDir, err := filepath.Abs(*dir)
 	if err != nil {
 		log.Fatal(err)
@@ -153,7 +162,6 @@ func main() {
 	log.Fatal(http.ListenAndServe(*addr, a.routes()))
 }
 
-// routes wires the contract and the probes.
 func (a *app) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+a.basePath+"/pause", a.pause)
@@ -184,7 +192,8 @@ func (a *app) resume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"paused": false, "incidentId": incident})
 }
 
-// ready fails while draining so the EndpointSlice controller removes the Pod.
+// ready fails during drain.
+// The EndpointSlice controller then removes the Pod.
 func (a *app) ready(w http.ResponseWriter, _ *http.Request) {
 	if a.draining.Load() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false})
@@ -193,14 +202,17 @@ func (a *app) ready(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
 }
 
-// health stays up during a pause: a liveness failure would restart the Pod and
-// throw away the local state MAYDAY is protecting.
+// health stays up during a pause.
+// A liveness failure would restart the Pod.
+// The restart would discard local state that MAYDAY protects.
 func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"healthy": true})
 }
 
-// fill writes new images until draining is set, then stops without exiting.
-// It takes the same admission slots as uploads, so the resume ramp meters both.
+// fill writes new images until drain starts.
+// It then stops. It does not exit.
+// It uses the same admission slots as uploads.
+// The resume ramp then meters both writers.
 func (a *app) fill() {
 	for i := 0; ; i++ {
 		if a.draining.Load() || !a.admit() {
@@ -253,8 +265,9 @@ func (a *app) writeSized(path string, block []byte, size int64) (err error) {
 	return nil
 }
 
-// writePrefill fills the directory to a fixed size before the fill loop starts,
-// so Benchmark 2 can measure checkpoints of exact sizes.
+// writePrefill fills the directory to a fixed size.
+// It runs before the fill loop starts.
+// Benchmark 2 can then measure exact checkpoint sizes.
 func (a *app) writePrefill(total int64) error {
 	block := make([]byte, 1<<20)
 	for i := int64(0); i*a.size < total; i++ {

@@ -41,66 +41,85 @@ import (
 )
 
 const (
-	// maxCheckpointAttempts stops a failing backend from being retried forever
-	// (Section 15: retry with a cap and a log).
+	// maxCheckpointAttempts stops endless retries after a backend failure.
+	// Section 15 requires a retry cap and a log.
 	maxCheckpointAttempts = 3
-	// cleanupLeaseDuration is how long the application may execute one cleanup.
-	// It must exceed the tombstone grace period plus the delete pass.
+	// cleanupLeaseDuration gives the app time for one cleanup.
+	// It must be longer than the tombstone grace period plus the delete pass.
 	cleanupLeaseDuration = 2 * time.Minute
 )
 
 const (
 	defaultPollInterval = 10 * time.Second
-	// pauseRetryInterval is the requeue delay after a failed pause or
-	// resume call. Warning starts with about 47s of TTE on a 1GiB Pod
-	// and saving needs about 37s, so retrying after a whole poll
-	// interval (11s) would eat the decision margin; 2s retries fast
-	// without hammering a struggling app in a tight loop.
+	// pauseRetryInterval sets the delay before a failed pause or resume retry.
+	// Warning starts at about 47s of TTE for a 1GiB Pod.
+	// Saving needs about 37s.
+	// A full poll interval is 11s.
+	// That delay uses too much decision margin.
+	// A 2s retry is fast.
+	// It also avoids a tight loop against a struggling app.
 	pauseRetryInterval = 2 * time.Second
-	// historyRetention is how long a Pod's series survives without a sample.
+	// historyRetention sets how long a Pod series stays without a sample.
 	historyRetention = 5 * time.Minute
-	// estimateInsufficient is the honest quality when no estimate can be made.
+	// estimateInsufficient gives the honest quality value when no estimate is possible.
 	estimateInsufficient = predict.QualityInsufficient
-	// recoverySettle is how long Recovery waits after reclamation before it
-	// returns to Normal, covering the app's own resume ramp.
+	// recoverySettle sets the Recovery wait after reclamation.
+	// Recovery then returns to Normal.
+	// The wait covers the app resume ramp.
 	//
-	// shortcut: the contract has no ramp-complete signal, so this is a fixed
-	// window rather than the app's actual ramp length (Section 8.4).
+	// shortcut: the contract has no ramp-complete signal.
+	// Use a fixed window, not the actual app ramp length (Section 8.4).
 	recoverySettle = 30 * time.Second
 )
 
-// sensorRefreshSeconds is how often the kubelet's ephemeral-storage VALUE
-// changes: about 90s on k3d (measured, see docs/BUILD-NOTES.md). The
-// fs-stats timestamp advances on every fetch, so a reading is never 90s
-// old by its timestamp — what lags is usedBytes, which holds constant for
-// ~80-160s and then steps. A value younger than one refresh cycle is
-// current for this sensor, not stale. Re-measure the usedBytes step
-// interval if the cluster changes; this is a measured value, not a law of
-// Kubernetes.
+// sensorRefreshSeconds is the kubelet ephemeral-storage value change interval.
+// The measured interval is about 90s on k3d.
+// See docs/BUILD-NOTES.md.
+// The fs-stats timestamp advances at each fetch.
+// Thus, a timestamp never shows a reading as 90s old.
+// The usedBytes value lags instead.
+// It stays constant for ~80-160s.
+// It then steps to a new value.
+// Treat a value younger than one refresh cycle as current.
+// Do not treat that value as stale.
+// Measure the usedBytes step interval again after a cluster change.
+// This value comes from measurement.
+// It is not a Kubernetes law.
 const sensorRefreshSeconds = 90
 
-// warningConfig is the warning budget. Upload is measured: Benchmark 2
-// (docs/BUILD-NOTES.md) puts checkpoint create+upload+read-back at about
-// 8.9 ms/MiB, so the controller sizes Upload per reconcile from the
-// threshold (WarningConfig.ForSize) instead of a fixed guess. Pause and
-// Cleanup are measured too (step 7 timing runs): the slowest of three
-// Warning runs was 0.87ms pause and 2.06s cleanup, budgeted at 1ms and 3s.
-// Checkpoint, Verify, Buffer and the decision margin remain estimates.
+// warningConfig holds the warning budget.
+// Benchmark 2 (docs/BUILD-NOTES.md) measured checkpoint create+upload+read-back.
+// That work takes about 8.9 ms/MiB.
+// The controller sizes Upload for each reconcile from the threshold.
+// It calls WarningConfig.ForSize for this size.
+// It does not use a fixed guess.
+// Step 7 timing runs also measured Pause and Cleanup.
+// The slowest pause in three Warning runs took 0.87ms.
+// The slowest cleanup in those runs took 2.06s.
+// The budget uses 1ms for Pause and 3s for Cleanup.
+// Checkpoint, Verify, Buffer, and the decision margin remain estimates.
 //
-// Cleanup stays 3s (decision, 10 Dec 2026; see docs/BUILD-NOTES.md). An
-// earlier proposal raised it to 8s for a node-wide API stall, but no 8s
-// cleanup was ever measured: the stall run's cleanup took 0.66ms (replay
-// cache) and the stall itself was the manager losing leader election and
-// exiting — an API-layer event that could have hit any phase, not a
-// cleanup duration. Stall risk lives in Buffer (10s) plus the decision
-// margin (10s), not in Cleanup. Cleanup is a planning number only: it
-// sizes the bands through Required.Total; the cleanup call itself is
-// bounded by the 90s cleanupTimeout in internal/appclient with replay.
+// Keep Cleanup at 3s.
+// This decision dates from 10 Dec 2026.
+// See docs/BUILD-NOTES.md.
+// An earlier proposal used 8s for a node-wide API stall.
+// No test measured an 8s cleanup.
+// The stall run cleanup took 0.66ms from the replay cache.
+// The manager lost leader election and exited during that stall.
+// That API-layer event could affect any phase.
+// It did not measure cleanup duration.
+// Buffer (10s) and the decision margin (10s) cover stall risk.
+// Cleanup does not cover stall risk.
+// Cleanup is only a planning number.
+// It sizes the bands through Required.Total.
+// The 90s cleanupTimeout in internal/appclient bounds the cleanup call.
+// That call also uses replay.
 var warningConfig = predict.WarningConfig{
 	Required: predict.Required{
 		Pause:      time.Millisecond,
 		Checkpoint: 10 * time.Second,
-		// Upload is set per reconcile by ForSize; zero here means unset.
+		// ForSize sets Upload for each reconcile.
+		// Zero here means unset.
 		Upload:  0,
 		Verify:  5 * time.Second,
 		Cleanup: 3 * time.Second,
@@ -109,22 +128,24 @@ var warningConfig = predict.WarningConfig{
 	DecisionMargin: 10 * time.Second,
 }
 
-// State strings stored in Policy status. A typo here would invent a new
-// state, so they live in one place.
+// These constants hold the Policy status state strings.
+// Keep them in one place.
+// A typo can create a false new state.
 const (
 	stateVerified = "verified"
 	stateFailed   = "failed"
 	stateDone     = "done"
 )
 
-// EventRecorder is the one method MAYDAY uses from the controller-runtime
-// recorder, so tests need a four-line stub instead of the full interface.
+// EventRecorder lists the one controller-runtime recorder method that MAYDAY uses.
+// Tests can use a four-line stub.
+// Tests do not need the full interface.
 type EventRecorder interface {
 	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...any)
 }
 
-// App is the Section 11 application contract. Nil disables pause/resume and
-// checkpointing.
+// App defines the Section 11 app contract.
+// A nil App disables pause, resume, and checkpointing.
 type App interface {
 	Pause(ctx context.Context, ep appclient.Endpoint, incidentID string) error
 	Resume(ctx context.Context, ep appclient.Endpoint, incidentID string) error
@@ -133,16 +154,20 @@ type App interface {
 	Cleanup(ctx context.Context, ep appclient.Endpoint, req appclient.CleanupRequest) (appclient.CleanupResult, error)
 }
 
-// StorageCheckpointPolicyReconciler reconciles a StorageCheckpointPolicy object
 type StorageCheckpointPolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 
-	// Usage reads ephemeral-storage usage. Nil disables sampling (tests only).
+	// Usage reads ephemeral-storage usage.
+	// Nil disables sampling.
+	// Use nil in tests only.
 	Usage measure.Provider
-	// Recorder emits Kubernetes events. Nil is tolerated.
+	// Recorder emits Kubernetes events.
+	// The controller accepts a nil Recorder.
 	Recorder EventRecorder
-	// App calls the application contract. Nil disables pause/resume (tests only).
+	// App calls the app contract.
+	// Nil disables pause and resume.
+	// Use nil in tests only.
 	App App
 
 	samples sampleStore
@@ -154,9 +179,12 @@ type StorageCheckpointPolicyReconciler struct {
 // +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile samples the Policy's Pods, publishes the worst one to status, and
-// acts on phase changes: pause, then a verified checkpoint at Critical, then
-// cleanup of the verified generation before any resume.
+// Reconcile samples the Policy Pods.
+// It writes the worst Pod to status.
+// It acts when the phase changes.
+// It pauses first.
+// At Critical, it then makes a verified checkpoint.
+// It cleans the verified generation before any resume.
 func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -191,23 +219,28 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 
-	// Watch-fed cache read, never an API list per tick.
+	// Read the watch-fed cache.
+	// Do not list from the API on each tick.
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(policy.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	measurementFailed := r.sample(ctx, policy, pods.Items, interval)
-	// Prune here, not in sample: sample returns early when Usage is nil,
-	// and dead Pod series must not leak even on that path.
+	// Prune here, not in sample.
+	// sample returns early when Usage is nil.
+	// Prune still removes dead Pod series on that path.
+	// Dead Pod series must not leak.
 	r.samples.prune(time.Now().Add(-historyRetention))
 	pauseRetry := r.publishWorst(ctx, policy, pods.Items, interval)
 
-	// A dead node gets hammered at full poll rate otherwise; back off to
-	// three intervals so the warning events and the API load stay bounded.
-	// A failed pause/resume overrides the backoff: the app call is known
-	// to be needed now, and every poll interval of delay comes straight
-	// out of the decision margin.
+	// Back off after a measurement failure.
+	// Use three poll intervals.
+	// This limit bounds warning events and API load.
+	// Without backoff, the controller polls a dead node at full rate.
+	// A failed pause or resume overrides the backoff.
+	// The app needs that call now.
+	// Each poll interval of delay uses decision margin.
 	requeue := interval
 	if measurementFailed {
 		requeue = 3 * interval
@@ -218,9 +251,12 @@ func (r *StorageCheckpointPolicyReconciler) Reconcile(ctx context.Context, req c
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
-// sample polls the Summary API once per node that has at least one Pod due,
-// then appends one sample per Pod. Node-level cost, not Pod-level. It
-// reports whether any node's read failed, so Reconcile can back off.
+// sample polls the Summary API once for each due node.
+// A due node has at least one due Pod.
+// sample then appends one sample for each Pod.
+// Cost scales by node, not by Pod.
+// sample reports any node read failure.
+// Reconcile uses that report to back off.
 func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) bool {
 	if r.Usage == nil {
 		return false
@@ -263,25 +299,34 @@ func (r *StorageCheckpointPolicyReconciler) sample(ctx context.Context, policy *
 	return failed
 }
 
-// publishWorst writes the worst selected Pod and its least-squares estimate to
-// status. A write happens only when a new sample arrived, the level changed,
-// the worst Pod changed, or a pause/resume was confirmed: the projected TTE
-// moves with the wall clock on every reconcile, so writing on any estimate
-// change turns one write into a reconcile loop (the write triggers a watch
-// event, which reconciles again, which writes again — 59 writes in one
-// second on the laptop cluster). The level still decides on the projected
-// TTE every tick, so a projection-driven level change between polls is
-// still written. Checkpoint/cleanup progress does not open the gate: it is
-// re-derived on the next poll tick, when a new sample opens the gate, and a
-// failing checkpoint increments its attempt count on every tick, which
-// would reintroduce the loop. Pause/resume confirmation does open it:
-// act() only calls the app when wantPaused flips, so once the confirmation
-// is persisted the next tick sees confirmed == wantPaused and makes no
-// call, which cannot loop. Without it, a pause that succeeds on a
-// no-sample tick is discarded and re-issued on the next poll, and a
-// duplicate resume restarts the app's ramp.
-// publishWorst reports whether a pause/resume call failed and should be
-// retried after pauseRetryInterval instead of the poll interval.
+// publishWorst writes the worst Pod to status.
+// It also writes the least-squares estimate.
+// Write status only after one of four events.
+// The events are a new sample, a level change, and a worst-Pod change.
+// A confirmed pause or resume is the fourth event.
+// The projected TTE moves with the wall clock at each reconcile.
+// A write on each estimate change creates a reconcile loop.
+// The write triggers a watch event.
+// That event starts another reconcile.
+// That reconcile writes again.
+// The laptop cluster made 59 writes in one second.
+// The level still uses the projected TTE at each tick.
+// Thus, the controller still writes a projection-driven level change between polls.
+// Checkpoint and cleanup progress do not open the write gate.
+// The next poll tick derives that progress again.
+// A new sample opens the gate at that tick.
+// A failing checkpoint adds one attempt at each tick.
+// That progress would restart the loop.
+// Pause and resume confirmation does open the gate.
+// act() calls the app only when wantPaused changes.
+// After the controller saves the confirmation, confirmed == wantPaused.
+// The next tick then makes no app call.
+// Thus, this path cannot loop.
+// Without this event, the controller discards a successful no-sample pause.
+// It issues that pause again at the next poll.
+// A duplicate resume also restarts the app ramp.
+// publishWorst reports a failed pause or resume call.
+// Reconcile then retries after pauseRetryInterval, not the poll interval.
 func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) bool {
 	log := logf.FromContext(ctx)
 	now := time.Now()
@@ -290,9 +335,11 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	worst, usedBytes := pick.pod, pick.usedBytes
 	status := policy.Status.DeepCopy()
 
-	// No Pod selected: the incident ends with the Pod. Clearing the status
-	// is itself the write; once cleared, the next reconcile finds nothing
-	// to clear and stops.
+	// No Pod is selected.
+	// The incident ends with the Pod.
+	// Clearing status is the write.
+	// The next reconcile then finds nothing to clear.
+	// Status writes then stop.
 	retrySoon := false
 	if !found {
 		if !clearStaleStatus(status) {
@@ -300,13 +347,14 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		}
 	} else {
 		window := r.samples.window(worst.UID)
-		// (a) A new sample arrived for the worst Pod: the newest sample's
-		// kubelet time differs from the published MeasurementTime. The
-		// timestamp is fresh on every fetch, so this fires on every poll
-		// and never on a watch-triggered extra reconcile.
+		// (a) A new sample arrived for the worst Pod.
+		// The newest sample kubelet time differs from the published MeasurementTime.
+		// Each fetch gives a fresh timestamp.
+		// Thus, this check fires at each poll.
+		// It never fires for a watch-triggered extra reconcile.
 		newSample := status.MeasurementTime == nil ||
 			!window[len(window)-1].Time.Equal(status.MeasurementTime.Time)
-		// (c) The worst Pod changed.
+		// (c) The worst Pod is different.
 		podChanged := status.ObservedPod != worst.Name
 		if podChanged {
 			if status.ObservedPod != "" {
@@ -318,9 +366,10 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		status.ObservedUsageBytes = usedBytes
 
 		threshold := pick.threshold
-		// selectWorst already estimated every matching Pod with the
-		// stale/projection rules documented there; reuse its estimate
-		// for the picked Pod instead of estimating twice.
+		// selectWorst already estimated each matching Pod.
+		// See selectWorst for the stale and projection rules.
+		// Reuse its estimate for the selected Pod.
+		// Do not estimate that Pod twice.
 		estimate := pick.estimate
 		if estimate.ProjectedUsageBytes != usedBytes {
 			log.V(1).Info("Projected Pod storage forward to now",
@@ -337,26 +386,28 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 		status.MeasurementTime = &measurementTime
 		status.WindowSeconds = estimate.WindowSeconds
 
-		// Checkpoint/cleanup progress is tracked so pause, checkpoint,
-		// and cleanup can see their own mutations, but it does not open
-		// the write gate: it is re-derived on the next poll tick, when a
-		// new sample opens the gate.
+		// Track checkpoint and cleanup progress for pause, checkpoint, and cleanup.
+		// Each action can then see its own changes.
+		// This progress does not open the write gate.
+		// The next poll tick derives it again.
+		// A new sample opens the gate at that tick.
 		actionChanged := false
 		verifyReclamation(status, &actionChanged)
 
-		// shortcut: only the Pod-limit risk path is wired; node pressure needs
-		// verified kubelet thresholds (Sections 5.2 and 14.4).
+		// shortcut: only the Pod-limit risk path works now.
+		// Node pressure needs verified kubelet thresholds (Sections 5.2 and 14.4).
 		oldLevel := predict.Level(status.Phase)
 		if oldLevel == "" {
 			oldLevel = predict.LevelNormal
 		}
 		nextLevel := predict.NextLevel(oldLevel, predict.Risk{
-			// The level decides on the projected usage, not the last
-			// reading: the reading's value can be ~90s old (the timestamp
-			// is fresh, the value lags), and the projected value is where
-			// the Pod is now. status.ObservedUsageBytes above keeps the
-			// reading itself; the projection is a decision input, not a
-			// measurement.
+			// Decide the level from projected usage, not the last reading.
+			// The reading value can be ~90s old.
+			// Its timestamp is fresh, but its value lags.
+			// The projected value estimates the Pod usage now.
+			// status.ObservedUsageBytes keeps the reading itself.
+			// Use the projection only as a decision input.
+			// Do not treat the projection as a measurement.
 			UsageBytes:             estimate.ProjectedUsageBytes,
 			ThresholdBytes:         threshold,
 			TimeToThresholdSeconds: estimate.TimeToThresholdSeconds,
@@ -368,9 +419,10 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 			started := metav1.NewTime(now)
 			status.RecoveryStartedAt = &started
 		}
-		// (b) The level changed. The projected TTE moves between polls,
-		// so this is what carries a projection-driven escalation to
-		// status when no new sample arrived.
+		// (b) The level changed.
+		// The projected TTE moves between polls.
+		// This check writes a projection-driven level rise to status.
+		// It works when no new sample arrived.
 		levelChanged := predict.Level(status.Phase) != nextLevel
 		if levelChanged {
 			status.Phase = string(nextLevel)
@@ -384,10 +436,13 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 					fmt.Sprintf("phase changed from %s to %s", oldLevel, nextLevel))
 			}
 		}
-		// Pause/resume runs every tick, not just on transitions: a failed
-		// call retries after pauseRetryInterval until the app confirms.
-		// Its confirmation opens the write gate (see the doc comment
-		// above); checkpoint/cleanup progress does not.
+		// Run pause and resume checks at each tick.
+		// Do not run them only at phase changes.
+		// Retry a failed call after pauseRetryInterval.
+		// Continue retries until the app confirms.
+		// That confirmation opens the write gate.
+		// See the publishWorst comment.
+		// Checkpoint and cleanup progress do not open the gate.
 		pauseChanged := false
 		retrySoon = r.act(ctx, policy, status, worst, nextLevel, &pauseChanged)
 		r.manageCheckpoint(ctx, policy, status, worst, nextLevel, &actionChanged)
@@ -408,14 +463,16 @@ func (r *StorageCheckpointPolicyReconciler) publishWorst(ctx context.Context, po
 	return retrySoon
 }
 
-// clearStaleStatus resets a Policy's status when no Pod is selected, so a
-// gone Pod cannot keep status and actions pointed at it, and a replacement
-// Pod starts a fresh incident instead of the old one's checkpoint, cleanup
-// or pause state. It reports whether anything changed.
+// clearStaleStatus resets Policy status when no Pod is selected.
+// A gone Pod then holds no status or actions.
+// A replacement Pod starts a new incident.
+// It does not inherit the old checkpoint, cleanup, or pause state.
+// clearStaleStatus reports any change.
 func clearStaleStatus(status *storagev1alpha1.StorageCheckpointPolicyStatus) bool {
 	changed := false
-	// The selected Pods are gone or have no sample: stale estimates must not
-	// keep looking healthy, and the incident ends with the Pod.
+	// The selected Pods are gone or have no sample.
+	// Stale estimates must not look healthy.
+	// The incident ends with the Pod.
 	clear := status.ObservedPod != "" ||
 		status.ObservedUsageBytes != 0 ||
 		status.VelocityBytesPerSec != 0 ||
@@ -469,19 +526,24 @@ func clearStaleStatus(status *storagev1alpha1.StorageCheckpointPolicyStatus) boo
 	return changed
 }
 
-// manageCheckpoint starts or polls the Section 9 checkpoint once the Pod is at
-// Warning or worse. Pause runs first at the same transition, then the app
-// quiesces and checkpoints. Checkpoint bytes never pass through the controller:
-// this carries the instruction and reads back a manifest, which Section 9.2
-// then verifies before anything downstream may rely on it.
+// manageCheckpoint starts or polls the Section 9 checkpoint.
+// It runs at Warning or a worse level.
+// Pause runs first at that phase change.
+// The app then quiesces and makes the checkpoint.
+// Checkpoint bytes never pass through the controller.
+// This function sends the instruction.
+// It reads back a manifest.
+// Section 9.2 verifies that manifest.
+// Later steps can rely on the manifest only after that check.
 func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) {
 	if r.App == nil || (level != predict.LevelWarning && level != predict.LevelCritical) ||
 		policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
 	}
-	// A verified generation may still need its cleanup retried. Without this,
-	// cleanup would run only on the reconcile that verified the checkpoint and
-	// a transient failure could never reach the attempt cap.
+	// A verified generation can still need a cleanup retry.
+	// Run that retry here.
+	// Without this path, cleanup runs only at checkpoint verification.
+	// A transient failure then never reaches the attempt cap.
 	if status.CheckpointState == stateVerified && status.LastCheckpointGeneration >= status.CheckpointGeneration {
 		if gen := status.LastCheckpointGeneration; status.LastCleanupGeneration < gen {
 			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
@@ -490,8 +552,9 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 		}
 		return
 	}
-	// A failing backend gets a capped number of attempts, then stays paused
-	// with the failure visible in status (Section 15).
+	// Give a failing backend a capped number of attempts.
+	// Then keep the Pod paused.
+	// Keep the failure visible in status (Section 15).
 	if status.CheckpointState == stateFailed && status.CheckpointAttempts >= maxCheckpointAttempts {
 		return
 	}
@@ -551,7 +614,8 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 		r.event(policy, corev1.EventTypeNormal, "CheckpointVerified",
 			fmt.Sprintf("generation %d verified at level %s (%d bytes)", gen, level2, report.SizeBytes))
 
-		// Cleanup runs once per verified generation, before any resume.
+		// Run cleanup once for each verified generation.
+		// Run it before any resume.
 		if status.LastCleanupGeneration < gen {
 			status.CleanupUsageBeforeBytes = status.ObservedUsageBytes
 			status.CleanupMeasured = false
@@ -560,9 +624,10 @@ func (r *StorageCheckpointPolicyReconciler) manageCheckpoint(ctx context.Context
 	}
 }
 
-// manageCleanup asks the application for its candidate manifest, sends only the
-// approved candidates back under a fencing lease, and records the four-number
-// reclamation report (Section 10).
+// manageCleanup asks the app for its candidate manifest.
+// It sends only approved candidates back to the app.
+// It sends them under a fencing lease.
+// It records the four-number reclamation report (Section 10).
 func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, gen int64, changed *bool) {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return
@@ -597,8 +662,9 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		if !c.Approved || c.Generation != gen {
 			continue
 		}
-		// The executor enforces the same rules; a path that is not local is
-		// never sent, so a bad manifest cannot widen the blast radius.
+		// The executor enforces the same rules.
+		// Never send a path that is not local.
+		// A bad manifest then cannot widen the affected area.
 		if !filepath.IsLocal(c.Path) {
 			r.event(policy, corev1.EventTypeWarning, "CleanupCandidateRejected",
 				fmt.Sprintf("generation %d: refusing non-local path %q", gen, c.Path))
@@ -609,11 +675,14 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 				fmt.Sprintf("generation %d: candidate for workload %q, not %q", gen, c.WorkloadID, pod.UID))
 			continue
 		}
-		// The manifest's base directory lets the controller check root
-		// membership itself, so an app that offers candidates outside
-		// the roots without enforcing them cannot get them approved.
-		// A manifest without an absolute base directory keeps the old
-		// behaviour: the roots ride along and the app enforces them.
+		// The manifest base directory lets the controller check root membership.
+		// The controller does this check itself.
+		// An app can offer candidates outside the roots.
+		// That app can also fail to enforce the roots.
+		// Such candidates still cannot get approval.
+		// A manifest without an absolute base directory keeps the old behaviour.
+		// The roots still go to the app.
+		// The app then enforces the roots.
 		if len(policy.Spec.CleanupRoots) > 0 && filepath.IsAbs(manifest.BaseDir) &&
 			!appclient.CandidateUnderRoots(policy.Spec.CleanupRoots, manifest.BaseDir, c.Path) {
 			r.event(policy, corev1.EventTypeWarning, "CleanupCandidateRejected",
@@ -623,8 +692,8 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		approved = append(approved, c)
 	}
 
-	// The lease ID is stable per Policy and generation: a retried request after
-	// a timeout must discover that the first call already succeeded (Section 11).
+	// Keep the lease ID stable for each Policy and generation.
+	// A retry after a timeout must find the first successful call (Section 11).
 	lease := appclient.CleanupLease{
 		ID:         fmt.Sprintf("%s/%d", policy.UID, gen),
 		ExpiresAt:  time.Now().Add(cleanupLeaseDuration).UTC(),
@@ -634,10 +703,12 @@ func (r *StorageCheckpointPolicyReconciler) manageCleanup(ctx context.Context, p
 		IncidentID: fmt.Sprintf("%s/cleanup/%d", policy.UID, gen),
 		Lease:      lease,
 		Candidates: approved,
-		// The roots ride along for the app to enforce at execution time
-		// too: the controller already refused out-of-roots candidates
-		// when the manifest reported a base directory, and the app
-		// re-checks against its own directory before tombstoning.
+		// Send the roots to the app again.
+		// The app enforces them at execution time.
+		// The controller already refused candidates outside the roots.
+		// It did that check when the manifest gave a base directory.
+		// The app checks the roots against its own directory again.
+		// It does this check before tombstoning.
 		Roots: policy.Spec.CleanupRoots,
 	})
 	if err != nil {
@@ -696,55 +767,70 @@ func setInt64(dst *int64, v int64, changed *bool) {
 	}
 }
 
-// verifyReclamation replaces the app's filesystem estimate with the drop the
-// Summary API reports, the headline number in Section 10.6.
+// verifyReclamation replaces the app filesystem estimate.
+// It uses the drop from the Summary API instead.
+// Section 10.6 uses that drop as the headline number.
 //
-// shortcut: the drop is attributed to the last cleanup while the same Pod is
-// observed; multi-Pod attribution waits for per-Pod cleanup state.
+// shortcut: assign the drop to the last cleanup for the same Pod.
+// Multi-Pod attribution waits for per-Pod cleanup state.
 func verifyReclamation(status *storagev1alpha1.StorageCheckpointPolicyStatus, changed *bool) {
 	if status.CleanupState != stateDone || status.CleanupMeasured || status.LastCleanupReport == nil || status.CleanupUsageBeforeBytes <= 0 {
 		return
 	}
 	after := status.ObservedUsageBytes
 	if after >= status.CleanupUsageBeforeBytes {
-		// No drop observed. When the app reported zero reclaimed bytes
-		// there is no drop to wait for: the files are already unlinked
-		// (or there was nothing to delete), so waiting would hold the Pod
-		// paused forever — Recovery and the next generation both need
-		// CleanupMeasured. Accept the app's zero and mark it measured.
-		// When the app reported more than zero, the Summary sample is
-		// just stale (it steps ~90s) and the drop is still coming.
+		// The controller sees no drop.
+		// If the app reported zero reclaimed bytes, no drop remains to wait for.
+		// The files are already unlinked, or no files needed deletion.
+		// Waiting would keep the Pod paused forever.
+		// Recovery needs CleanupMeasured.
+		// The next generation also needs CleanupMeasured.
+		// Accept the app zero value.
+		// Mark cleanup as measured.
+		// If the app reported more than zero, the Summary sample is stale.
+		// That sample steps at ~90s intervals.
+		// The drop is still coming.
 		if status.LastCleanupReport.ReclaimedBytes == 0 {
 			status.CleanupMeasured = true
 			*changed = true
 		}
 		return
 	}
-	// The Summary API is the headline number; the app's unlinked bytes are
-	// kept separately because accounting can disagree with the filesystem.
+	// Use the Summary API value as the headline number.
+	// Keep the app unlinked bytes in a separate field.
+	// Accounting can disagree with the filesystem.
 	status.LastCleanupReport.ReclaimedBytes = status.CleanupUsageBeforeBytes - after
 	status.CleanupMeasured = true
 	*changed = true
 }
 
-// act drives the app's pause state toward what the current level needs.
-// Pause starts at Warning; once paused it holds through Notice. Recovery
-// resumes the app so its own ramp can run, and a new risk pauses it again
-// (Section 8.4).
+// act moves the app pause state toward the current level need.
+// Pause starts at Warning.
+// A paused app stays paused through Notice.
+// Recovery resumes the app.
+// The app ramp can then run.
+// A new risk pauses the app again (Section 8.4).
 //
-// act runs on every reconcile, not just on phase transitions. status.Paused
-// and status.PausedPodUID are the durable record of the last confirmed
-// pause, scoped to the Pod that confirmed it, so a failed call is retried
-// instead of being forgotten until the next transition. act reports
-// whether the call failed, so Reconcile can retry after
-// pauseRetryInterval rather than a whole poll interval.
+// act runs at each reconcile, not only at phase changes.
+// status.Paused records the last confirmed pause.
+// status.PausedPodUID scopes that record to the confirming Pod.
+// These status fields are the durable record.
+// act retries a failed call.
+// It does not wait for the next phase change.
+// act reports a failed call.
+// Reconcile then retries after pauseRetryInterval.
+// It does not wait for a full poll interval.
 //
-// shortcut: only the worst Pod is acted on, and only it is resumed. The
-// worst Pod is picked TTE-first (see rankBefore) with stickiness during an
-// active incident, so a paused Pod normally stays worst until its incident
-// finishes; if a Critical challenger with a much smaller TTE does take
-// over, the paused Pod keeps its pause until it is the worst Pod again.
-// Per-Pod action tracking needs per-Pod status, which v0.1 does not have.
+// shortcut: act only on the worst Pod.
+// Resume only that Pod.
+// rankBefore picks the worst Pod by TTE first.
+// Stickiness applies during an active incident.
+// Thus, a paused Pod usually stays worst until its incident ends.
+// A Critical challenger can take over with a much smaller TTE.
+// The paused Pod then stays paused.
+// It stays paused until it becomes worst again.
+// Per-Pod action tracking needs per-Pod status.
+// v0.1 has no per-Pod status.
 func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *storagev1alpha1.StorageCheckpointPolicy, status *storagev1alpha1.StorageCheckpointPolicyStatus, pod corev1.Pod, level predict.Level, changed *bool) bool {
 	if r.App == nil || policy.Spec.AppEndpoint.Port == 0 || pod.Status.PodIP == "" {
 		return false
@@ -789,9 +875,11 @@ func (r *StorageCheckpointPolicyReconciler) act(ctx context.Context, policy *sto
 	return false
 }
 
-// beginNewGeneration rotates the checkpoint generation when a new crisis
-// arrives after a completed reclamation. The previous generation is verified
-// and its files are gone, so reusing it would skip both checkpoint and cleanup.
+// beginNewGeneration moves to a new checkpoint generation.
+// It runs when a new crisis follows a completed reclamation.
+// The previous generation is verified.
+// Its files are gone.
+// Reuse of that generation would skip checkpoint and cleanup.
 func beginNewGeneration(status *storagev1alpha1.StorageCheckpointPolicyStatus, level predict.Level) bool {
 	if level != predict.LevelWarning && level != predict.LevelCritical {
 		return false
@@ -812,10 +900,12 @@ func beginNewGeneration(status *storagev1alpha1.StorageCheckpointPolicyStatus, l
 	return true
 }
 
-// holdIncompleteIntervention keeps a paused workload paused on a flat reading
-// until its checkpoint is verified and cleaned up (Section 7). A lull during a
-// long checkpoint is not recovery; resuming there would restart the fill and
-// certify a checkpoint the app no longer confirms.
+// holdIncompleteIntervention keeps a paused workload paused.
+// It holds the pause during a flat reading.
+// It holds until checkpoint verification and cleanup finish (Section 7).
+// A lull during a long checkpoint is not recovery.
+// Resume during that lull would restart the fill.
+// It would also certify a checkpoint without current app confirmation.
 func holdIncompleteIntervention(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus) predict.Level {
 	if old != predict.LevelWarning && old != predict.LevelCritical {
 		return next
@@ -845,10 +935,11 @@ func phaseSeverity(level predict.Level) int {
 	}
 }
 
-// applyRecovery layers the Section 7 Recovery state on the prediction. Recovery
-// is the resume ramp, not a risk level: it begins after reclamation is measured
-// and the risk has cleared, and ends after the settle window so the app has
-// time to ramp back on its own.
+// applyRecovery adds the Section 7 Recovery state to the prediction.
+// Recovery is the resume ramp, not a risk level.
+// It starts after measured reclamation and cleared risk.
+// It ends after the settle window.
+// The app can ramp back on its own during that window.
 func applyRecovery(old, next predict.Level, status *storagev1alpha1.StorageCheckpointPolicyStatus, now time.Time) (predict.Level, bool) {
 	cleared := next == predict.LevelNormal || next == predict.LevelNotice
 	if (old == predict.LevelWarning || old == predict.LevelCritical) &&
@@ -863,7 +954,8 @@ func applyRecovery(old, next predict.Level, status *storagev1alpha1.StorageCheck
 	return next, false
 }
 
-// thresholdBytes is the lower of the Pod's own limit and the Policy ceiling.
+// thresholdBytes returns the lower value.
+// It compares the Pod limit with the Policy ceiling.
 func thresholdBytes(policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.Pod) int64 {
 	limit := podEphemeralLimit(pod)
 	if ceiling := policy.Spec.PolicyThresholdBytes; ceiling != nil && *ceiling > 0 &&
@@ -873,34 +965,48 @@ func thresholdBytes(policy *storagev1alpha1.StorageCheckpointPolicy, pod corev1.
 	return limit
 }
 
-// podRisk is one matching Pod's ranking inputs for one tick: its latest
-// reading, its estimate, and the level that estimate classifies to from
-// Normal (a non-worst Pod has no phase history of its own in v0.1).
+// podRisk holds ranking inputs for one matching Pod at one tick.
+// It holds the latest reading and the estimate.
+// It also holds the level from that estimate.
+// Classify that level from Normal.
+// A non-worst Pod has no phase history in v0.1.
 type podRisk struct {
 	pod       corev1.Pod
 	usedBytes int64
 	threshold int64
-	// ratio is usedBytes as a share of the Pod's ephemeral-storage limit,
-	// 0 when no limit is set.
+	// ratio gives usedBytes as a share of the Pod ephemeral-storage limit.
+	// ratio is 0 when the Pod has no limit.
 	ratio    float64
 	estimate predict.Result
-	// tte is the ranking time-to-threshold in seconds, nil when unknown
-	// (flat or falling usage, insufficient or stale data, no threshold).
-	// A Pod already at or over its threshold ranks with tte 0 even when
-	// the estimate itself reports no TTE (stale or thin data): the line
-	// is crossed on the reading we have. A Pod at 95% or more of its
-	// threshold with no estimate TTE ranks with a synthetic 60s (see
-	// selectWorst). Ranking only: status publishes the estimate's TTE.
+	// tte gives the ranking time-to-threshold in seconds.
+	// tte is nil when the value is unknown.
+	// Unknown cases include flat or falling usage.
+	// They also include insufficient data, stale data, and no threshold.
+	// A Pod at or over its threshold ranks with tte 0.
+	// This rule applies even when the estimate reports no TTE.
+	// Stale or thin data can cause that case.
+	// The current reading already crosses the line.
+	// A Pod at 95% or more of its threshold can also lack estimate TTE.
+	// Such a Pod ranks with a synthetic 60s tte.
+	// See selectWorst.
+	// Use synthetic tte only for ranking.
+	// Status publishes the estimate TTE.
 	tte   *float64
 	level predict.Level
 }
 
-// rankBefore reports whether a outranks b as the worst Pod. Priority 1 is
-// TTE, smallest first: time left is the real danger, percent full alone
-// picks a slow 90% Pod over a fast 70% Pod that hits the line first.
-// Priority 2 is most storage: highest share of limit, then more bytes,
-// then name, so equal-TTE ties and the no-TTE Pods (which rank after every
-// TTE Pod) still order deterministically.
+// rankBefore reports if a ranks before b as worst Pod.
+// Priority 1 is TTE, smallest first.
+// Time left is the real danger.
+// Percent full alone can pick a slow 90% Pod.
+// A fast 70% Pod can hit the line first.
+// Priority 2 is most storage.
+// Compare the share of limit first.
+// Then compare bytes.
+// Then compare name.
+// This order is deterministic for equal-TTE ties.
+// No-TTE Pods rank after each TTE Pod.
+// This order is also deterministic for no-TTE Pods.
 func rankBefore(a, b podRisk) bool {
 	if (a.tte == nil) != (b.tte == nil) {
 		return a.tte != nil
@@ -917,13 +1023,18 @@ func rankBefore(a, b podRisk) bool {
 	return a.pod.Name < b.pod.Name
 }
 
-// selectWorst estimates every matching Pod and picks the worst by
-// rankBefore, with stickiness during an active incident (below). Sample
-// history already exists for every matching Pod — sample() appends per Pod
-// UID, not only for the previous worst — so estimating all of them is
-// in-memory arithmetic on data already held, no extra polling. A Pod whose
-// newest sample is older than three poll intervals cannot win: a gone or
-// replaced Pod must not keep status and actions pointed at a dead IP.
+// selectWorst estimates each matching Pod.
+// It picks the worst Pod with rankBefore.
+// Stickiness applies during an active incident.
+// See the stickiness comment below.
+// Each matching Pod already has sample history.
+// sample() appends samples by Pod UID.
+// It does not append only for the previous worst Pod.
+// Estimation is in-memory arithmetic on held data.
+// It needs no extra polling.
+// A Pod cannot win with a sample older than three poll intervals.
+// A gone or replaced Pod must not hold status or actions.
+// Status and actions must not point at a dead IP.
 func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.StorageCheckpointPolicy, pods []corev1.Pod, interval time.Duration) (podRisk, bool) {
 	now := time.Now()
 	var ranked []podRisk
@@ -938,12 +1049,14 @@ func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.
 			samples[i] = predict.Sample{Time: window[i].Time, UsedBytes: window[i].UsedBytes}
 		}
 		threshold := thresholdBytes(policy, pod)
-		// A value is stale only when it has not changed for longer than
-		// one sensor refresh plus two polls. The timestamp is fresh on
-		// every fetch; what lags is the value, so the stale clock runs
-		// from the last value change, not the last fetch. The projection
-		// age caps at one refresh: a value that has sat unchanged for
-		// longer is carried forward at most one refresh, not indefinitely.
+		// A value is stale after one sensor refresh plus two polls without change.
+		// Each fetch gives a fresh timestamp.
+		// The value lags behind that timestamp.
+		// Start the stale clock at the last value change.
+		// Do not start it at the last fetch.
+		// Cap projection age at one refresh.
+		// Carry an unchanged value forward for one refresh at most.
+		// Do not carry it forward without a limit.
 		estimate := predict.Estimate(samples, threshold, now,
 			time.Duration(sensorRefreshSeconds)*time.Second+2*interval,
 			time.Duration(sensorRefreshSeconds)*time.Second)
@@ -961,15 +1074,19 @@ func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.
 			zero := 0.0
 			risk.tte = &zero
 		}
-		// Guardrail: a Pod at 95% or more of its threshold with no TTE
-		// (flat right now, or data too thin/stale to estimate) is one
-		// burst away from the line, so ranking it behind a Pod with a
-		// 500s countdown reacts late. Give it a synthetic ranking TTE
-		// of 60s: behind real countdowns of 60s or less, ahead of larger
-		// ones and other no-TTE Pods. Ranking only — status keeps the
-		// estimate's real (nil) TTE, and the level below is classified
-		// from the real TTE, so the synthetic value never shows as a
-		// measurement and never makes the Pod Critical by itself.
+		// Guardrail: a Pod at 95% or more of its threshold can lack TTE.
+		// Flat usage can cause that case.
+		// Thin or stale data can also cause it.
+		// One burst can take such a Pod to the line.
+		// Ranking it behind a 500s countdown reacts too late.
+		// Give it a synthetic ranking TTE of 60s.
+		// It then ranks behind real countdowns of 60s or less.
+		// It ranks ahead of larger countdowns and other no-TTE Pods.
+		// Use the synthetic value only for ranking.
+		// Status keeps the real estimate TTE, which is nil.
+		// Classify the level from the real TTE.
+		// The synthetic value never appears as a measurement.
+		// It never makes the Pod Critical alone.
 		if risk.tte == nil && threshold > 0 &&
 			estimate.ProjectedUsageBytes >= int64(0.95*float64(threshold)) {
 			synthetic := 60.0
@@ -994,15 +1111,20 @@ func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.
 		}
 	}
 
-	// Stickiness: TTE is a noisy estimate, so without this the worst Pod
-	// can flap tick to tick between two filling Pods and neither incident
-	// gets finished. While an incident is active for the status Pod
-	// (Warning/Critical phase, or a confirmed pause), it stays worst
-	// unless the challenger is Critical with a much smaller TTE: less
-	// than half the current Pod's TTE. A paused Pod's own TTE usually
-	// vanishes (the pause stops the fill), so a nil current TTE never
-	// yields while paused or checkpointing; it yields only when nothing
-	// is in progress for the current Pod and the challenger is Critical.
+	// Stickiness: TTE is a noisy estimate.
+	// Without stickiness, the worst Pod can change at each tick.
+	// Two filling Pods can trade that rank.
+	// Neither incident then finishes.
+	// An incident is active in Warning or Critical phase.
+	// A confirmed pause also makes an incident active.
+	// The status Pod stays worst during that incident.
+	// A Critical challenger can replace it with a much smaller TTE.
+	// That TTE must be less than half the current Pod TTE.
+	// A paused Pod usually loses its TTE.
+	// The pause stops the fill.
+	// A nil current TTE never yields during pause or checkpointing.
+	// It yields only with no work in progress for the current Pod.
+	// The challenger must also be Critical.
 	status := policy.Status
 	active := status.Phase == string(predict.LevelWarning) ||
 		status.Phase == string(predict.LevelCritical) || status.Paused
@@ -1013,8 +1135,10 @@ func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.
 		if risk.pod.Name != status.ObservedPod {
 			continue
 		}
-		// A replacement Pod reusing the name is not the incident Pod:
-		// the pause confirmation is scoped by UID, so stickiness is too.
+		// A replacement Pod can reuse the incident Pod name.
+		// That Pod is not the incident Pod.
+		// The pause confirmation uses UID scope.
+		// Stickiness uses the same UID scope.
 		if status.Paused && status.PausedPodUID != string(risk.pod.UID) {
 			break
 		}
@@ -1029,10 +1153,12 @@ func (r *StorageCheckpointPolicyReconciler) selectWorst(policy *storagev1alpha1.
 	return best, true
 }
 
-// podEphemeralLimit is the Pod's effective ephemeral-storage budget: the
-// larger of the app containers' summed limits and the single largest init
-// container limit. Kubernetes runs init containers one at a time, so
-// summing them overstates the budget.
+// podEphemeralLimit returns the Pod ephemeral-storage budget.
+// Add the app container limits.
+// Find the largest single init container limit.
+// Return the larger of those two values.
+// Kubernetes runs init containers one at a time.
+// A sum of init limits overstates the budget.
 func podEphemeralLimit(pod corev1.Pod) int64 {
 	var appTotal, maxInit int64
 	for _, c := range pod.Spec.Containers {
@@ -1060,17 +1186,22 @@ func (r *StorageCheckpointPolicyReconciler) event(policy *storagev1alpha1.Storag
 	r.Recorder.Eventf(policy, nil, eventType, reason, "Measure", "%s", message)
 }
 
-// policiesForPod maps a Pod change to the Policies that select it, so a new or
-// replaced Pod is picked up without waiting for the next poll.
+// policiesForPod maps a Pod change to matching Policies.
+// A new or replaced Pod then needs no wait for the next poll.
 //
-// The candidates come from the field index on spec.selector.matchLabels
-// (policySelectorIndex): one index lookup per Pod label, plus the
-// expressions-only bucket. A Policy whose matchLabels share no entry with
-// the Pod cannot match it, so it is never listed. Every candidate is still
-// verified against its full selector before it is enqueued — the index only
-// narrows the set, it never decides a match. If a lookup fails (the index
-// is not registered), nothing is enqueued and the Pod is picked up on the
-// next poll instead.
+// Get candidates from the field index on spec.selector.matchLabels.
+// That index is policySelectorIndex.
+// Do one index lookup for each Pod label.
+// Also check the expressions-only bucket.
+// A Policy cannot match with no matchLabels entry in common with the Pod.
+// Do not list such a Policy.
+// Check each candidate against its full selector.
+// Enqueue a candidate only after that check.
+// The index only narrows the candidate set.
+// The index never decides a match.
+// A lookup can fail when the index is not registered.
+// Then enqueue nothing.
+// The next poll picks up the Pod instead.
 func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -1096,8 +1227,9 @@ func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, 
 			}
 			seen[name] = struct{}{}
 			selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.Selector)
-			// An empty selector matches every Pod; Reconcile rejects it, so do
-			// not enqueue it on every Pod event either.
+			// An empty selector matches each Pod.
+			// Reconcile rejects an empty selector.
+			// Do not enqueue it for each Pod event.
 			if err != nil || selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
 				continue
 			}
@@ -1107,21 +1239,23 @@ func (r *StorageCheckpointPolicyReconciler) policiesForPod(ctx context.Context, 
 	return requests
 }
 
-// policySelectorIndex is the field index that lets policiesForPod find
-// candidate Policies without listing the whole namespace per Pod event.
-// A Policy is indexed under one key per matchLabels entry ("key=value"); a
-// Policy with no matchLabels but with matchExpressions is indexed under
-// policySelectorExpressionsOnly, and a Policy with an empty selector is
-// indexed under nothing, so it is never a candidate.
+// policySelectorIndex is the field index for candidate Policies.
+// policiesForPod uses it to avoid a namespace list at each Pod event.
+// Index a Policy under one key for each matchLabels entry.
+// Each key has the form "key=value".
+// Index a Policy with matchExpressions and no matchLabels differently.
+// Use policySelectorExpressionsOnly for that Policy.
+// Index a Policy with an empty selector under no key.
+// Such a Policy is never a candidate.
 const policySelectorIndex = "spec.selector.matchLabels"
 
-// policySelectorExpressionsOnly is the index key for Policies whose
-// selector has matchExpressions but no matchLabels. It carries no "=",
-// so it can never collide with a "key=value" label key: label keys and
-// values cannot contain "=".
+// policySelectorExpressionsOnly is the index key for one Policy type.
+// That type has matchExpressions but no matchLabels.
+// The key has no "=" character.
+// Thus, it cannot collide with a "key=value" label key.
+// Label keys and values cannot contain "=".
 const policySelectorExpressionsOnly = "matchExpressions-only"
 
-// policySelectorIndexKeys returns the index keys for one Policy.
 func policySelectorIndexKeys(obj client.Object) []string {
 	policy, ok := obj.(*storagev1alpha1.StorageCheckpointPolicy)
 	if !ok {
@@ -1141,11 +1275,10 @@ func policySelectorIndexKeys(obj client.Object) []string {
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
 func (r *StorageCheckpointPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// The field index must be registered before the manager's cache
-	// starts, so Pod events can look Policies up by selector instead of
-	// listing the namespace.
+	// Register the field index before the manager cache starts.
+	// Pod events can then look up Policies by selector.
+	// They do not need a namespace list.
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &storagev1alpha1.StorageCheckpointPolicy{}, policySelectorIndex, policySelectorIndexKeys); err != nil {
 		return err
 	}

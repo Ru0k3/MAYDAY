@@ -27,7 +27,8 @@ import (
 	"time"
 )
 
-// The controller polls at 10s and uses this warning budget (step 8 config).
+// The controller polls each 10s.
+// It uses this warning budget from the step 8 config.
 const (
 	tracePoll     = 10 * time.Second
 	traceMaxAge   = 30 * time.Second
@@ -87,14 +88,16 @@ func loadTraces(t *testing.T) []usageTrace {
 	return traces
 }
 
-// pollSamples subsamples a 1s recording at the controller's 10s cadence. The
-// value is the newest reading at or before each tick.
+// pollSamples takes samples each 10s from a 1s recording.
+// It uses the controller cadence.
+// Each tick uses the newest reading at or before that tick.
 func pollSamples(tr usageTrace) []Sample {
 	last := tr.Samples[len(tr.Samples)-1].T
 	var polls []Sample
 	for tick := 0.0; tick <= last; tick += tracePoll.Seconds() {
-		// IndexFunc finds the first sample after the tick; -1 means every
-		// sample is at or before it, so the newest is the last one.
+		// IndexFunc finds the first sample after the tick.
+		// A -1 result means all samples are at or before the tick.
+		// Then the last sample is the newest sample.
 		index := slices.IndexFunc(tr.Samples, func(s traceSample) bool { return s.T > tick })
 		if index == -1 {
 			index = len(tr.Samples)
@@ -197,9 +200,11 @@ func median(values []float64) float64 {
 	return (values[middle-1] + values[middle]) / 2
 }
 
-// TestTraceScore replays every recorded trace through all five algorithms and
-// reports Benchmarks 1 and 3. It asserts the harness computed a crossing and a
-// finite prediction on the smooth fill, then leaves the ranking in the log.
+// TestTraceScore replays each recorded trace through all five algorithms.
+// It reports Benchmarks 1 and 3.
+// It asserts a crossing in the harness calculation.
+// It also asserts a finite prediction for the smooth fill.
+// It leaves the ranking in the log.
 func TestTraceScore(t *testing.T) {
 	traces := loadTraces(t)
 	for _, tr := range traces {
@@ -243,8 +248,9 @@ func TestTraceScore(t *testing.T) {
 	summarize(t, traces, true)
 }
 
-// summarize reports Benchmark 3 for one configuration; the burst check is the
-// shipped one, so the second call is the headline.
+// summarize reports Benchmark 3 for one configuration.
+// The burst check is the shipped check.
+// Thus the second call gives the headline result.
 func summarize(t *testing.T, traces []usageTrace, withBurst bool) {
 	t.Helper()
 	for _, alg := range algorithms {
@@ -271,8 +277,10 @@ func summarize(t *testing.T, traces []usageTrace, withBurst bool) {
 }
 
 func TestReplayScoringMath(t *testing.T) {
-	// 1 byte/s through a 100-byte threshold: crossing at 100s, so the warning
-	// budget (80s) is met at t=20 and the lead is exactly 80s.
+	// Usage grows 1 byte/s toward a 100-byte threshold.
+	// It crosses at 100s.
+	// The 80s warning budget is met at t=20.
+	// Thus the lead equals exactly 80s.
 	tr := usageTrace{Name: "synthetic", ThresholdBytes: 100}
 	for i := 0; i <= 100; i++ {
 		tr.Samples = append(tr.Samples, traceSample{T: float64(i), UsedBytes: int64(i)})

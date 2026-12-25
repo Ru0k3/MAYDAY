@@ -14,46 +14,57 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package predict turns timestamped usage samples into a growth velocity and
-// a time to threshold. It is pure arithmetic: no Kubernetes imports.
+// Package predict converts timestamped usage samples into growth velocity.
+// It also computes time to threshold.
+// It uses pure arithmetic.
+// It imports no Kubernetes packages.
 package predict
 
 import "time"
 
-// EstimateQuality tells the reader how much to trust an Estimate.
+// EstimateQuality shows how much a reader can trust an Estimate.
 const (
 	QualityOK           = "ok"
 	QualityInsufficient = "insufficient"
 	QualityStale        = "stale"
 )
 
-// Sample is one usage reading. Time is the measurement time from the source,
-// not the time the controller fetched it.
+// Sample holds one usage reading.
+// Time gives the source measurement time.
+// It does not give the controller fetch time.
 type Sample struct {
 	Time      time.Time
 	UsedBytes int64
 }
 
-// Result is one prediction for one threshold.
+// Result holds one prediction for one threshold.
 type Result struct {
 	VelocityBytesPerSec float64
-	// TimeToThresholdSeconds is nil when unknown. Zero means the threshold is
-	// already crossed - never a positive future time.
+	// TimeToThresholdSeconds is nil when the time is unknown.
+	// Zero means usage already crossed the threshold.
+	// Zero never means a positive future time.
 	TimeToThresholdSeconds *float64
 	Quality                string
 	SampleCount            int
 	WindowSeconds          float64
-	// ProjectedUsageBytes is the usage carried forward to the estimate time:
-	// the last reading plus velocity times the value's age, when the Pod is
-	// still growing. The age counts from the last value change, not the
-	// last fetch: the kubelet's fs-stats timestamp advances on every fetch
-	// while usedBytes only steps about every 90s, so the fetch time says
-	// nothing about how old the value is. It equals the last reading when
-	// the usage is flat, falling, fresh, or too stale to project, so
-	// callers can use it unconditionally.
+	// ProjectedUsageBytes carries usage forward to the estimate time.
+	// It adds velocity times value age to the last reading.
+	// It applies this step only while the Pod still grows.
+	// Age starts at the last value change.
+	// Age does not start at the last fetch.
+	// The kubelet fs-stats timestamp advances at each fetch.
+	// But usedBytes steps only about every 90s.
+	// Thus fetch time does not show value age.
+	// Flat usage gives the last reading.
+	// Falling usage gives the last reading.
+	// Fresh usage gives the last reading.
+	// Too-stale usage also gives the last reading.
+	// Thus callers can use this field without a condition.
 	ProjectedUsageBytes int64
-	// ProjectionAgeSeconds is the value age the projection used, in
-	// seconds, after the projection cap. Zero when no projection was
-	// computed (too few samples, or a stale value).
+	// ProjectionAgeSeconds gives the value age for the projection.
+	// It gives the age in seconds after the projection cap.
+	// It is zero when no projection exists.
+	// Too few samples can cause this zero.
+	// A stale value can also cause this zero.
 	ProjectionAgeSeconds float64
 }

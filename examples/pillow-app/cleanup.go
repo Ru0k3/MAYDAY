@@ -34,17 +34,17 @@ import (
 
 const maydayDir = ".mayday"
 
-// JSON error key and the checkpoint states, shared so a typo cannot invent a
-// new key or state.
+// Use these shared names for the JSON error key and checkpoint states.
+// A typo then cannot create a new key or state.
 const (
 	errorKey    = "error"
 	stateDone   = "done"
 	stateFailed = "failed"
 )
 
-// cleanupCandidates is GET /mayday/cleanupcandidates?generation=N: the
-// application names the files tied to a verified checkpoint, and only names
-// files it is willing to lose.
+// cleanupCandidates handles GET /mayday/cleanupcandidates?generation=N.
+// The app names files in a verified checkpoint.
+// It names only files that it can lose.
 func (a *app) cleanupCandidates(w http.ResponseWriter, r *http.Request) {
 	gen, err := strconv.ParseInt(r.URL.Query().Get("generation"), 10, 64)
 	if err != nil || gen <= 0 {
@@ -81,11 +81,11 @@ func (a *app) candidates(gen int64) (manifest appclient.CleanupManifest, err err
 	manifest = appclient.CleanupManifest{Generation: gen, BaseDir: a.dir}
 	for _, e := range entries {
 		if strings.HasPrefix(e.name, maydayDir+"/") {
-			continue // tombstones and quarantine are never candidates
+			continue // Never make tombstones or quarantine files candidates.
 		}
 		info, err := root.Lstat(e.name)
 		if err != nil || !info.Mode().IsRegular() {
-			continue // gone, or no longer a plain file
+			continue // The file is gone or is not a plain file now.
 		}
 		candidate := appclient.CleanupCandidate{
 			CleanupID:  fmt.Sprintf("%s/%d/%s", a.podUID, gen, e.name),
@@ -108,8 +108,10 @@ func (a *app) candidates(gen int64) (manifest appclient.CleanupManifest, err err
 	return manifest, nil
 }
 
-// cleanup is POST /mayday/cleanup: tombstone, wait out the grace period,
-// revalidate generation and inode, then unlink. Anything uncertain stays.
+// cleanup handles POST /mayday/cleanup.
+// First, tombstone each file. Next, wait for the grace period.
+// Then check the generation and inode again. Last, unlink the file.
+// Keep each file if any check is not certain.
 func (a *app) cleanup(w http.ResponseWriter, r *http.Request) {
 	var req appclient.CleanupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -135,16 +137,18 @@ type tombstone struct {
 }
 
 type tombstoned struct {
-	path    string // where the file was
-	trash   string // where the tombstone put it
+	path    string // Original file path.
+	trash   string // Trash path after tombstone.
 	size    int64
 	inode   uint64
 	modTime time.Time
-	gen     int64 // checkpoint generation the file belongs to
+	gen     int64 // Checkpoint generation for this file.
 }
 
-// recordHold keeps one file-hold duration, bounded to the last 256, so the
-// grace can be derived from recent measurements instead of a picked number.
+// recordHold keeps one file-hold time.
+// It keeps only the last 256 samples.
+// Derive the grace from these recent samples.
+// Do not use a fixed guess.
 func (a *app) recordHold(d time.Duration) {
 	a.holdMu.Lock()
 	defer a.holdMu.Unlock()
@@ -154,9 +158,9 @@ func (a *app) recordHold(d time.Duration) {
 	}
 }
 
-// p99Hold is the 99th percentile of the recorded file-hold durations. It
-// reports false while fewer than 10 samples exist, so an early cleanup
-// cannot derive a grace from one or two holds.
+// p99Hold returns the 99th percentile of recorded file-hold times.
+// It returns false if fewer than 10 samples exist.
+// An early cleanup then cannot derive grace from one or two holds.
 func (a *app) p99Hold() (p99 time.Duration, n int, ok bool) {
 	a.holdMu.Lock()
 	defer a.holdMu.Unlock()
@@ -166,7 +170,7 @@ func (a *app) p99Hold() (p99 time.Duration, n int, ok bool) {
 	}
 	sorted := append([]time.Duration(nil), a.holdSamples...)
 	slices.Sort(sorted)
-	// 1-based ceil(0.99*n), as a 0-based index.
+	// Change 1-based ceil(0.99*n) to a 0-based index.
 	idx := (99*n+99)/100 - 1
 	idx = max(idx, 0)
 	if idx >= n {
@@ -175,12 +179,17 @@ func (a *app) p99Hold() (p99 time.Duration, n int, ok bool) {
 	return sorted[idx], n, true
 }
 
-// derivedGrace is the Section 10.3 grace: the p99 of the measured file-hold
-// durations plus a 1s buffer for p99 estimation error, the tail beyond p99,
-// and scheduling jitter. Replica lag and clock skew are zero here (one copy
-// on one host, durations on the monotonic clock). With too few samples the
-// configured grace is the conservative fallback. The result is capped at
-// 30s so the grace plus the delete pass always fits the 90s cleanup timeout.
+// derivedGrace gives the Section 10.3 grace period.
+// Add 1s to the measured p99 file-hold time.
+// The 1s covers p99 estimate error and times above p99.
+// It also covers scheduling jitter.
+// Replica lag and clock skew are zero here.
+// There is one copy on one host.
+// The code measures time on the monotonic clock.
+// Use the configured grace if samples are too few.
+// This fallback is safe.
+// Limit the result to 30s.
+// Grace plus deletion then fits the 90s cleanup timeout.
 func (a *app) derivedGrace() (grace, p99 time.Duration, samples int) {
 	p99, n, ok := a.p99Hold()
 	if !ok {
@@ -217,9 +226,10 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 
-	// A retried cleanup with the same lease returns the completed report. Without
-	// this, the manifest is already empty and the retry would report zero
-	// reclaimed bytes for data the first call really removed.
+	// Return the completed report for a retry with the same lease.
+	// The manifest is empty after the first call.
+	// Without this check, the retry reports zero reclaimed bytes.
+	// The first call did remove that data.
 	if result, ok := a.cleanupResults[req.Lease.ID]; ok {
 		return result, nil
 	}
@@ -256,8 +266,8 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 		})
 	}
 
-	// Only the controller's approved set is considered; approval is not
-	// inferred from age or size.
+	// Consider only files that the controller approved.
+	// Do not infer approval from age or size.
 	approved := map[string]appclient.CleanupCandidate{}
 	for _, c := range req.Candidates {
 		result.CandidateBytes += c.SizeBytes
@@ -266,25 +276,28 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 		}
 	}
 
-	// 1. Tombstone: rename to trash on the same filesystem, keep the bytes.
+	// Step 1: Tombstone each file.
+	// Rename it to trash on the same filesystem. Keep its bytes.
 	pending := a.tombstone(root, byName, approved, gen, req.Roots, record)
 
-	// 2. Grace: readers already holding a file finish before it is removed.
-	// The grace is derived from the measured p99 file-hold duration
-	// (Section 10.3), not a picked number; with too few samples the
-	// configured grace is the fallback.
+	// Step 2: Wait for the grace period.
+	// Readers that hold a file can finish before removal.
+	// Derive grace from the measured p99 file-hold time.
+	// See Section 10.3. Do not use a fixed guess.
+	// Use the configured grace if samples are too few.
 	grace, p99, samples := a.derivedGrace()
 	log.Printf("cleanup %s: grace=%s (p99 hold=%s, samples=%d)", req.Lease.ID, grace, p99, samples)
 	time.Sleep(grace)
 
-	// 3. Revalidate the lease, generation, open handles and inode at the
-	// last second, then delete. Anything uncertain is restored, not deleted.
+	// Step 3: Check the lease and generation at the last second.
+	// Also check open handles and the inode. Then delete the file.
+	// Restore the file if any check is not certain.
 	deleted := map[string]int64{}
 	for i, t := range pending {
 		if !req.Lease.ExpiresAt.After(time.Now()) {
 			record(t.path, t.size, t.inode, "aborted-lease-expired")
-			// An aborted cleanup must not strand files in trash: restore
-			// everything still waiting, including this one.
+			// Do not leave files in trash after an abort.
+			// Restore all waiting files, including this file.
 			for _, rest := range pending[i:] {
 				action := restore(root, rest)
 				record(rest.path, rest.size, rest.inode, action)
@@ -308,11 +321,13 @@ func (a *app) runCleanup(req appclient.CleanupRequest) (result appclient.Cleanup
 	return result, nil
 }
 
-// restore renames a tombstoned file back to its original path. It returns
-// the audit action to record: "trash-lost" when the trash entry is gone,
-// "trash-changed" when a different file now sits at the trash path (left
-// alone), "restored" when the rename happened, "restore-failed" when it
-// did not.
+// restore renames a tombstoned file to its original path.
+// It returns the audit action to record.
+// It returns "trash-lost" if the trash entry is gone.
+// It returns "trash-changed" if a different file is in trash.
+// It leaves that different file alone.
+// It returns "restored" after a successful rename.
+// It returns "restore-failed" after a failed rename.
 func restore(root *os.Root, t tombstoned) string {
 	info, err := root.Lstat(t.trash)
 	if err != nil {
@@ -327,9 +342,9 @@ func restore(root *os.Root, t tombstoned) string {
 	return "restored"
 }
 
-// heldOpen reports whether any file descriptor in this process refers to
-// path. A reader still holding a tombstoned file means the grace did not
-// cover it; the file is restored, not deleted.
+// heldOpen reports if a file descriptor in this process uses path.
+// A reader can still hold a tombstoned file after grace.
+// Restore that file. Do not delete it.
 func heldOpen(path string) bool {
 	fds, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
@@ -345,16 +360,19 @@ func heldOpen(path string) bool {
 	return false
 }
 
-// deleteOne revalidates one tombstoned file at the last second and deletes
-// it. It returns true when the file was unlinked. Anything uncertain — a
-// superseded generation, a reader still holding the file, a changed trash
-// entry — is restored instead of deleted (Section 10.1).
+// deleteOne checks one tombstoned file at the last second.
+// It then deletes the file if all checks pass.
+// It returns true after it unlinks the file.
+// Restore the file if any check is not certain.
+// Examples are a superseded generation and a held file.
+// A changed trash entry is another example. See Section 10.1.
 func (a *app) deleteOne(
 	root *os.Root, t tombstoned,
 	record func(path string, size int64, ino uint64, action string),
 ) bool {
-	// Generation: the checkpoint that authorised this file must still be
-	// the verified one. A superseded generation kills the approval.
+	// Check the generation first.
+	// The authorising checkpoint must still be the verified checkpoint.
+	// A superseded generation cancels the approval.
 	a.checkMu.Lock()
 	status, ok := a.checkpoints[t.gen]
 	a.checkMu.Unlock()
@@ -363,7 +381,8 @@ func (a *app) deleteOne(
 		record(t.path, t.size, t.inode, action)
 		return false
 	}
-	// Open handles: a reader still holding the file outlived the grace.
+	// Check open handles next.
+	// A reader that holds the file has outlived the grace.
 	if heldOpen(filepath.Join(a.dir, t.trash)) {
 		action := restore(root, t)
 		if action == "restored" {
@@ -372,10 +391,12 @@ func (a *app) deleteOne(
 		record(t.path, t.size, t.inode, action)
 		return false
 	}
-	// The trash entry must still be the tombstoned file. Inode alone is not
-	// proof: filesystems recycle inode numbers, so a replaced entry can
-	// carry the same inode. Size and modTime must match too, the same
-	// triple the tombstone step checks.
+	// The trash entry must still be the tombstoned file.
+	// An inode alone does not prove this fact.
+	// Filesystems reuse inode numbers.
+	// Thus, a replacement entry can have the same inode.
+	// Size and modTime must also match.
+	// The tombstone step checks the same three values.
 	info, err := root.Lstat(t.trash)
 	if err != nil || inode(info) != t.inode || info.Size() != t.size ||
 		!info.ModTime().Equal(t.modTime) || !info.Mode().IsRegular() {
@@ -391,9 +412,11 @@ func (a *app) deleteOne(
 	return true
 }
 
-// tombstone moves each approved candidate into trash, skipping anything
-// unknown, changed, hard-linked, outside the cleanup roots, or
-// un-renamable. It returns the files waiting out the grace period.
+// tombstone moves each approved candidate into trash.
+// It skips unknown, changed, and hard-linked files.
+// It also skips files outside the cleanup roots.
+// It skips files that it cannot rename.
+// It returns files that wait for the grace period.
 func (a *app) tombstone(root *os.Root, byName map[string]tarEntry,
 	approved map[string]appclient.CleanupCandidate, gen int64, roots []string,
 	record func(path string, size int64, ino uint64, action string)) []tombstoned {
@@ -432,8 +455,9 @@ func (a *app) tombstone(root *os.Root, byName map[string]tarEntry,
 	return pending
 }
 
-// heldOpenBytes counts bytes whose name is gone but a process still holds the
-// file open: unlinked is not reclaimed until the last handle closes.
+// heldOpenBytes counts bytes in unlinked files that a process holds open.
+// The system does not reclaim those bytes yet.
+// It reclaims them after the last handle closes.
 func heldOpenBytes(deleted map[string]int64) int64 {
 	var total int64
 	fds, err := os.ReadDir("/proc/self/fd")

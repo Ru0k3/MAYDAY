@@ -25,17 +25,21 @@ import (
 	"github.com/Ru0k3/MAYDAY/internal/measure"
 )
 
-// maxSamples bounds per-Pod history: 80 samples spans at least two sensor
-// steps (~90s each) at the 5s poll, so the step-rate estimator can see the
-// last two value changes; at the 10s poll it is ~13 minutes, but only the
-// newest window and the last two changes are ever read, so the extra
-// history is inert. 20 samples spanned ~100s at 5s poll, which is barely
-// one step: the previous change had usually fallen out of history and the
-// step rate was undefined exactly when it was needed.
+// maxSamples limits history for each Pod to 80 samples.
+// At a 5s poll, 80 samples span at least two sensor steps.
+// Each sensor step is ~90s.
+// The step-rate estimator can then see the last two value changes.
+// At a 10s poll, 80 samples span ~13 minutes.
+// Code reads only the newest window and the last two changes.
+// Extra history has no effect.
+// A limit of 20 samples spanned ~100s at a 5s poll.
+// That span covered barely one sensor step.
+// The previous change usually left the history.
+// The step rate was then undefined at the time of need.
 const maxSamples = 80
 
-// sampleStore keeps a rolling window per Pod UID. Keying by UID is what keeps
-// a replaced Pod from inheriting its predecessor's history.
+// sampleStore keeps a rolling window for each Pod UID.
+// UID keys stop a replacement Pod from inheriting predecessor history.
 type sampleStore struct {
 	mu      sync.Mutex
 	samples map[types.UID][]measure.Sample
@@ -54,8 +58,9 @@ func (s *sampleStore) append(uid types.UID, sample measure.Sample) {
 	s.samples[uid] = window
 }
 
-// window returns a copy so prediction can read the series without holding the
-// lock or racing an append.
+// window returns a copy of the sample series.
+// Prediction can read the copy without the lock.
+// Prediction also avoids a race with append.
 func (s *sampleStore) window(uid types.UID) []measure.Sample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -72,8 +77,8 @@ func (s *sampleStore) latest(uid types.UID) (measure.Sample, bool) {
 	return window[len(window)-1], true
 }
 
-// prune drops series whose newest sample is older than cutoff, so deleted or
-// replaced Pods cannot leak memory.
+// prune removes each series with a newest sample older than cutoff.
+// Deleted and replaced Pods then cannot leak memory.
 func (s *sampleStore) prune(cutoff time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

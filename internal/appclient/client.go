@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package appclient speaks the application contract from Section 11. It is
-// plain HTTP: no Kubernetes imports, and every call has a timeout.
+// Package appclient speaks the application contract in Section 11.
+// It uses plain HTTP. It imports no Kubernetes packages.
+// Each call has a timeout.
 package appclient
 
 import (
@@ -30,26 +31,26 @@ import (
 	"time"
 )
 
-// Endpoint is one Pod's contract listener.
+// Endpoint identifies one Pod contract listener.
 type Endpoint struct {
 	PodIP    string
 	Port     int32
 	BasePath string
 }
 
-// URL joins the base path and action without doubling slashes.
+// URL joins the base path and action without duplicate slashes.
 func (e Endpoint) URL(action string) string {
 	base := strings.TrimRight(e.BasePath, "/")
 	return fmt.Sprintf("http://%s:%d%s/%s", e.PodIP, e.Port, base, action)
 }
 
-// Client calls the application endpoints. HTTP is exposed so tests can inject
-// a transport; New sets a timeout.
+// Client calls the application endpoints.
+// Tests can inject a transport through HTTP. New sets a timeout.
 type Client struct {
 	HTTP *http.Client
 }
 
-// New returns a client whose every request is bounded by timeout.
+// New returns a client. The timeout bounds each request.
 func New(timeout time.Duration) *Client {
 	return &Client{HTTP: &http.Client{Timeout: timeout}}
 }
@@ -58,8 +59,9 @@ type incident struct {
 	IncidentID string `json:"incidentId"`
 }
 
-// CheckpointRequest asks the app to create checkpoint generation. The app
-// holds its own S3 credentials; the controller never sends them.
+// CheckpointRequest asks the app to create a checkpoint generation.
+// The app holds its own S3 credentials.
+// The controller never sends these credentials.
 type CheckpointRequest struct {
 	IncidentID string `json:"incidentId"`
 	Generation int64  `json:"generation"`
@@ -67,8 +69,9 @@ type CheckpointRequest struct {
 	Endpoint   string `json:"endpoint,omitempty"`
 }
 
-// Verification records how far the checkpoint has been proven, from a transport
-// acknowledgement up to an application-confirmed read-back (Section 9.2).
+// Verification records the proven checkpoint level.
+// The level ranges from a transport acknowledgement to app-confirmed
+// read-back. See Section 9.2.
 type Verification struct {
 	Uploaded        bool `json:"uploaded"`
 	SizeMatches     bool `json:"sizeMatches"`
@@ -78,9 +81,9 @@ type Verification struct {
 	CandidatesSafe  bool `json:"candidatesSafe"`
 }
 
-// CheckpointStatus is the app's replayable answer for one generation. Long
-// work is asynchronous, so the controller polls this and never holds a request
-// open.
+// CheckpointStatus is the replayable app answer for one generation.
+// Long work runs asynchronously. The controller polls this status.
+// It never holds a request open.
 type CheckpointStatus struct {
 	State        string       `json:"state"` // pending|creating|uploading|verifying|done|failed
 	IncidentID   string       `json:"incidentId,omitempty"`
@@ -95,30 +98,32 @@ type CheckpointStatus struct {
 	Error        string       `json:"error,omitempty"`
 }
 
-// pauseResumeTimeout bounds one pause or resume call. A healthy pause is a
-// flag flip measured under 1ms live, so 2s is generous for a slow but
-// healthy app, while a hanging app fails fast enough for the controller's
-// short retry to stay inside the decision margin. Checkpoint and cleanup
-// keep their own longer bounds.
+// pauseResumeTimeout bounds one pause or resume call.
+// A healthy pause flips a flag. Live measurement shows a time under 1ms.
+// A 2s bound gives a slow, healthy app enough time.
+// A hanging app fails fast.
+// The controller short retry then stays in the decision margin.
+// Checkpoint and cleanup keep longer bounds.
 const pauseResumeTimeout = 2 * time.Second
 
-// Pause flips the app's draining flag. The call is idempotent; incidentID lets
-// the app deduplicate a retried request.
+// Pause sets the app draining flag. The call is idempotent.
+// The incidentID lets the app deduplicate a retried request.
 func (c *Client) Pause(ctx context.Context, ep Endpoint, incidentID string) error {
 	ctx, cancel := context.WithTimeout(ctx, pauseResumeTimeout)
 	defer cancel()
 	return c.post(ctx, ep, "pause", incidentID)
 }
 
-// Resume clears the draining flag and lets the app start its own ramp.
+// Resume clears the draining flag. The app then starts its own ramp.
 func (c *Client) Resume(ctx context.Context, ep Endpoint, incidentID string) error {
 	ctx, cancel := context.WithTimeout(ctx, pauseResumeTimeout)
 	defer cancel()
 	return c.post(ctx, ep, "resume", incidentID)
 }
 
-// CleanupCandidate is one item the application offers for deletion (Section
-// 10.2). An old or large file is never a candidate on its own.
+// CleanupCandidate is one deletion item from the application.
+// See Section 10.2. An old file alone is never a candidate.
+// A large file alone is never a candidate.
 type CleanupCandidate struct {
 	CleanupID        string `json:"cleanupId"`
 	WorkloadID       string `json:"workloadId,omitempty"`
@@ -130,22 +135,28 @@ type CleanupCandidate struct {
 	Approved         bool   `json:"approved"`
 }
 
-// CleanupManifest is the app's candidate list for a checkpoint generation.
+// CleanupManifest is the app candidate list for one checkpoint generation.
 type CleanupManifest struct {
 	Generation int64 `json:"generation"`
-	// BaseDir is the absolute directory the candidate paths are relative
-	// to, so the controller can check root membership before approving.
-	// Empty when the app does not report it; then the controller cannot
-	// check and the app-side enforcement is the only bound, as before.
+	// BaseDir is the absolute directory for candidate paths.
+	// Candidate paths are relative to BaseDir.
+	// The controller checks root membership before approval.
+	// BaseDir is empty if the app does not report it.
+	// The controller then cannot check root membership.
+	// App-side enforcement is then the only bound.
+	// This behavior matches the earlier behavior.
 	BaseDir    string             `json:"baseDir,omitempty"`
 	Candidates []CleanupCandidate `json:"candidates"`
 }
 
-// CandidateUnderRoots reports whether the app-relative candidate path
-// resolves inside one of the Policy's cleanup roots. An empty root list
-// means the Policy sets no bound, so everything is allowed. The base
-// directory must be absolute: a relative one resolves against nothing and
-// never matches an absolute root, so callers check that first.
+// CandidateUnderRoots reports whether a candidate path is inside a cleanup
+// root. The path is relative to the app. The roots come from the Policy.
+// An empty root list means no Policy bound.
+// The function then allows every path.
+// The base directory must be absolute.
+// A relative base directory resolves against nothing.
+// It never matches an absolute root.
+// Callers must check the base directory first.
 func CandidateUnderRoots(roots []string, baseDir, path string) bool {
 	if len(roots) == 0 {
 		return true
@@ -163,29 +174,30 @@ func CandidateUnderRoots(roots []string, baseDir, path string) bool {
 	return false
 }
 
-// CleanupLease freezes the candidate set while cleanup runs. If it expires,
-// deletion aborts (Section 10.3).
+// CleanupLease freezes the candidate set during cleanup.
+// Deletion aborts if the lease expires. See Section 10.3.
 type CleanupLease struct {
 	ID         string    `json:"id"`
 	ExpiresAt  time.Time `json:"expiresAt"`
 	Generation int64     `json:"generation"`
 }
 
-// CleanupRequest asks the app to execute cleanup under a lease.
+// CleanupRequest asks the app to run cleanup under a lease.
 type CleanupRequest struct {
 	IncidentID string             `json:"incidentId"`
 	Lease      CleanupLease       `json:"lease"`
 	Candidates []CleanupCandidate `json:"candidates"`
-	// Roots are the Policy's cleanup roots, for the app to enforce. The
-	// controller also checks membership itself when the manifest reports
-	// a base directory (CleanupManifest.BaseDir). An app that reports no
-	// base directory is bounded by its own enforcement only, and an app
-	// that lies about both can only be bounded by a sidecar
-	// (docs/BUILD-NOTES.md, step 7).
+	// Roots lists the Policy cleanup roots for app enforcement.
+	// The controller also checks root membership itself.
+	// It checks membership when the manifest reports a base directory.
+	// See CleanupManifest.BaseDir.
+	// Without a reported base directory, app enforcement is the only bound.
+	// Only a sidecar can bound an app that lies about both.
+	// See docs/BUILD-NOTES.md, step 7.
 	Roots []string `json:"roots,omitempty"`
 }
 
-// CleanupResult is the four-number reclamation report (Section 10.6).
+// CleanupResult is the four-number reclamation report. See Section 10.6.
 type CleanupResult struct {
 	LeaseID        string `json:"leaseId"`
 	CandidateBytes int64  `json:"candidateBytes"`
@@ -194,7 +206,8 @@ type CleanupResult struct {
 	ReclaimedBytes int64  `json:"reclaimedBytes"`
 }
 
-// Checkpoint begins a generation, or reports its status if it already began.
+// Checkpoint starts a checkpoint generation.
+// It reports the status if the generation already started.
 func (c *Client) Checkpoint(ctx context.Context, ep Endpoint, req CheckpointRequest) (CheckpointStatus, error) {
 	var status CheckpointStatus
 	if err := postJSON(ctx, c.HTTP, ep, "checkpoint", req, &status); err != nil {
@@ -203,7 +216,7 @@ func (c *Client) Checkpoint(ctx context.Context, ep Endpoint, req CheckpointRequ
 	return status, nil
 }
 
-// CleanupCandidates fetches the app's candidate manifest for a generation.
+// CleanupCandidates fetches the app candidate manifest for a generation.
 func (c *Client) CleanupCandidates(ctx context.Context, ep Endpoint, generation int64) (CleanupManifest, error) {
 	var manifest CleanupManifest
 	url := fmt.Sprintf("%s?generation=%d", ep.URL("cleanupcandidates"), generation)
@@ -213,14 +226,15 @@ func (c *Client) CleanupCandidates(ctx context.Context, ep Endpoint, generation 
 	return manifest, nil
 }
 
-// cleanupTimeout must exceed the tombstone grace plus the delete pass. The
-// controller's lease is two minutes, so a timed-out cleanup is replayed, not
-// repeated.
+// cleanupTimeout must exceed the tombstone grace period plus the delete pass.
+// The controller lease lasts two minutes.
+// The system replays a timed-out cleanup. It does not repeat the cleanup.
 const cleanupTimeout = 90 * time.Second
 
-// Cleanup asks the app to execute cleanup under a lease and returns the report.
-// It gets its own timeout: the shared pause/resume timeout is far too short for
-// a deletion pass.
+// Cleanup asks the app to run cleanup under a lease.
+// It returns the cleanup report. Cleanup uses its own timeout.
+// The shared pause and resume timeout is much too short.
+// A deletion pass needs a longer timeout.
 func (c *Client) Cleanup(ctx context.Context, ep Endpoint, req CleanupRequest) (CleanupResult, error) {
 	var result CleanupResult
 	slow := *c.HTTP
@@ -235,8 +249,9 @@ func (c *Client) post(ctx context.Context, ep Endpoint, action, incidentID strin
 	return postJSON(ctx, c.HTTP, ep, action, incident{IncidentID: incidentID}, nil)
 }
 
-// postJSON encodes req, posts it to action, and decodes a 2xx response into out
-// when out is non-nil. A failed close is reported when nothing else failed.
+// postJSON encodes req and posts it to action.
+// It decodes a 2xx response into out. It decodes only if out is not nil.
+// It reports a failed body close if no other error occurred.
 func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action string, req any, out any) (err error) {
 	var body bytes.Buffer
 	if err := json.NewEncoder(&body).Encode(req); err != nil {
@@ -274,8 +289,8 @@ func postJSON(ctx context.Context, httpClient *http.Client, ep Endpoint, action 
 	return nil
 }
 
-// getJSON fetches url and decodes a 2xx response. A failed close is reported
-// when nothing else failed.
+// getJSON fetches url and decodes a 2xx response into out.
+// It reports a failed body close if no other error occurred.
 func (c *Client) getJSON(ctx context.Context, url string, out any) (err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
